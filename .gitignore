@@ -1,0 +1,16 @@
+# Secrets
+.env
+
+# Environment and build output (recreated by build.ps1)
+.venv/
+build/
+dist/
+*.spec
+__pycache__/
+
+# Runtime data from command-line runs (the app keeps its data in %APPDATA%\GPUHunter)
+state.json
+price_history.csv
+price_history.legacy-*.csv
+gpuhunter.log
+*.tmp

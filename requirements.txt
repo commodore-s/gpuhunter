@@ -1,0 +1,7 @@
+# Runtime. Playwright's Chromium (~150 MB) is downloaded on first run into
+# %LOCALAPPDATA%\ms-playwright, or ahead of time with: python -m playwright install --no-shell chromium
+customtkinter>=5.2
+playwright==1.66.0
+
+# Build only: packaging into GPUHunter.exe (see build.ps1)
+pyinstaller>=6.0

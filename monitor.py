@@ -1,0 +1,201 @@
+"""GPU Hunter engine + command-line mode.
+
+The desktop app (app.py) drives run_once() from a worker thread. This file also
+runs on its own without the GUI:
+
+    python monitor.py            # loop forever, every settings.check_interval_minutes
+    python monitor.py --once     # one pass and exit
+    python monitor.py --test-alert
+
+Discord webhook: settings.discord_webhook_url in config.json, or the
+DISCORD_WEBHOOK_URL environment variable (which wins if set).
+"""
+import argparse
+import os
+import random
+import time
+
+import storage
+from alerts import Notifier, evaluate
+from common import Listing, log
+
+MIN_INTERVAL_MINUTES = 5  # guard against a typo like 0.5 hammering every retailer
+
+
+def make_notifier(settings, **callbacks):
+    webhook = os.environ.get('DISCORD_WEBHOOK_URL') or settings.get('discord_webhook_url')
+    return Notifier(webhook, **callbacks)
+
+
+def interval_minutes(settings):
+    interval = float(settings.get('check_interval_minutes', 0) or 0)
+    if 0 < interval < MIN_INTERVAL_MINUTES:
+        log(f"[!] check_interval_minutes={interval} is below {MIN_INTERVAL_MINUTES}; "
+            f"using {MIN_INTERVAL_MINUTES}")
+        interval = MIN_INTERVAL_MINUTES
+    return interval
+
+
+def enabled(entries):
+    return [e for e in entries if e.get('enabled', True)]
+
+
+def applies(item, retailer_cfg):
+    only = item.get('retailers')
+    if only and retailer_cfg['name'] not in only:
+        return False
+    # Retailers without a usable search (search_url omitted) are only checked for
+    # items that give their own URL for that store under "urls".
+    return bool(retailer_cfg.get('search_url') or (item.get('urls') or {}).get(retailer_cfg['name']))
+
+
+def validate_retailer(r):
+    missing = [k for k in ('name', 'item_selector') if not r.get(k)]
+    if not r.get('result_price_selector') and not r.get('price_selector'):
+        missing.append('result_price_selector or price_selector')
+    return missing
+
+
+def _record_health(state, notifier, key, result_count, error, threshold, matched=0, unloaded=0):
+    """Track each store/item pair. Warn once when it keeps returning nothing
+    (stale selectors, bot blocks), and once more when it recovers."""
+    h = state['health'].setdefault(key, {'failures': 0, 'alerted': False})
+    h['last_checked'] = storage.now_str()
+    h['last_count'] = result_count
+    h['last_matched'] = matched
+    h['last_unloaded'] = unloaded
+    if error or result_count == 0:
+        h['failures'] += 1
+        h['last_error'] = error or 'no results on page'
+        if h['failures'] >= threshold and not h['alerted']:
+            notifier.text(f"⚠️ {key}: no results for {h['failures']} checks in a row "
+                          f"({h['last_error']}). Selectors may be stale or the site is blocking.")
+            h['alerted'] = True
+    else:
+        if h['alerted']:
+            notifier.text(f"✅ {key}: working again.")
+        h.update(failures=0, alerted=False, last_error=None, last_ok=storage.now_str())
+
+
+def run_once(config, state, notifier, should_stop=lambda: False):
+    """One full pass over every enabled item x store. Updates `state` in place,
+    appends to the CSV, sends alerts. Returns a summary dict."""
+    settings = config['settings']
+    items = enabled(config['watchlist'])
+    retailers = enabled(config['retailers'])
+    threshold = settings.get('health_alert_after', 3)
+    summary = {'listings': [], 'alerts': [], 'stopped': False}
+    if not items:
+        log("[-] Watchlist is empty (or every item is disabled).")
+        return summary
+
+    scraped = []
+    for r in retailers:
+        missing = validate_retailer(r)
+        if missing:
+            log(f"[-] {r.get('name')}: skipping, missing {', '.join(missing)}")
+        else:
+            scraped.append(r)
+    jobs = [(r, i) for r in scraped for i in items if applies(i, r)]
+    log(f"[*] Checking {len(items)} item(s) across {len(scraped)} store(s) ({len(jobs)} searches)")
+
+    all_listings = []
+    if jobs:
+        from scrapers import BrowserScraper
+        with BrowserScraper(settings.get('browser', 'auto'),
+                            headless=not settings.get('show_browser_window', False)) as browser:
+            for n, (r, item) in enumerate(jobs):
+                if should_stop():
+                    log("[*] Stopped before finishing this check.")
+                    summary['stopped'] = True
+                    break
+                if n:
+                    time.sleep(random.uniform(3, 8))  # don't fire searches back-to-back
+                key = f"{r['name']} / {item['name']}"
+                log(f"[*] {key}")
+                try:
+                    listings, count = browser.search(r, item)
+                    all_listings.extend(listings)
+                    _record_health(state, notifier, key, count, None, threshold,
+                                   matched=len(listings), unloaded=browser.last_unloaded)
+                except Exception as e:
+                    msg = str(e).splitlines()[0] if str(e) else type(e).__name__
+                    log(f"    [!] {type(e).__name__}: {msg}")
+                    _record_health(state, notifier, key, 0, msg[:150], threshold)
+
+    # --- Compare with last run, alert, persist ---------------------------------
+    alerts = []
+    items_by_name = {i['name']: i for i in items}
+    now = storage.now_str()
+    for l in all_listings:
+        key = f"{l.item}|{l.url}"
+        prev = state['listings'].get(key)
+        verdict = evaluate(l, prev, items_by_name[l.item], settings)
+        if verdict:
+            alerts.append((l, *verdict))
+            state['alert_history'].append({
+                'time': now, 'kind': verdict[0], 'reason': verdict[1], 'item': l.item,
+                'retailer': l.retailer, 'name': l.name, 'url': l.url, 'price': l.price})
+        state['listings'][key] = {
+            'item': l.item, 'retailer': l.retailer, 'name': l.name, 'url': l.url,
+            'price': l.price, 'in_stock': l.in_stock, 'last_seen': now,
+        }
+    state['last_pass'] = now
+
+    for l in all_listings:
+        stock = 'IN STOCK' if l.in_stock else 'OUT'
+        price = f"${l.price:,.2f}" if l.price is not None else 'n/a'
+        log(f"    {stock:8} {price:>10}  {l.retailer:16} {l.name[:60]}")
+
+    storage.append_listings(all_listings)
+    notifier.deals(alerts)
+    storage.save_state(state)
+    log(f"[+] Logged {len(all_listings)} listing(s), {len(alerts)} alert(s)")
+    summary.update(listings=all_listings, alerts=alerts)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Price/stock monitor with Discord alerts")
+    parser.add_argument('--once', action='store_true',
+                        help="single pass even if check_interval_minutes is set")
+    parser.add_argument('--test-alert', action='store_true',
+                        help="send a sample alert to Discord and exit")
+    args = parser.parse_args()
+
+    if args.test_alert:
+        notifier = make_notifier(storage.load_config()['settings'])
+        if not notifier.webhook_url:
+            raise SystemExit("[-] No Discord webhook set (settings.discord_webhook_url)")
+        sample = Listing('Test item', 'example.com', 'GPU Hunter test alert - it works!',
+                         'https://example.com', 123.45, '$123.45', True)
+        notifier.deals([(sample, 'restock', 'Test alert')])
+        return
+
+    while True:
+        try:
+            config = storage.load_config()  # re-read each pass so edits apply without a restart
+            state = storage.load_state()
+        except storage.ConfigError as e:
+            raise SystemExit(f"[-] {e}")
+        started = time.monotonic()
+        try:
+            run_once(config, state, make_notifier(config['settings']))
+        except Exception as e:
+            log(f"[!] Run failed: {type(e).__name__}: {e}")
+        log(f"[+] Pass complete in {time.monotonic() - started:.0f}s")
+
+        interval = interval_minutes(config['settings'])
+        if args.once or interval <= 0:
+            return
+        # Jitter so requests don't land at the exact same second every cycle.
+        sleep_s = interval * 60 * random.uniform(0.85, 1.15)
+        log(f"[*] Next check in {sleep_s / 60:.1f} min")
+        time.sleep(sleep_s)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("\n[*] Stopped.")

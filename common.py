@@ -1,0 +1,103 @@
+"""Shared data type and text helpers (no browser / network code here)."""
+import re
+import threading
+from dataclasses import dataclass
+from typing import Optional
+from urllib.parse import urlparse
+
+_log_sinks = []
+_log_lock = threading.Lock()
+
+
+def log(message):
+    """All engine output goes through here: printed for the CLI, and also passed
+    to any sink the GUI registers (sinks are called from the worker thread)."""
+    print(message, flush=True)
+    with _log_lock:
+        sinks = list(_log_sinks)
+    for sink in sinks:
+        try:
+            sink(message)
+        except Exception:
+            pass
+
+
+def add_log_sink(fn):
+    with _log_lock:
+        _log_sinks.append(fn)
+
+
+@dataclass
+class Listing:
+    item: str            # watchlist item name, e.g. "RTX 5070 Ti"
+    retailer: str        # e.g. "newegg.com"
+    name: str            # product title as the retailer shows it
+    url: str             # canonical product URL
+    price: Optional[float]
+    raw_price: str
+    in_stock: bool
+
+
+# Dollars, then optional cents written as ".99", " .99" (split elements) or " 99"
+# (superscript cents with no dot, e.g. B&H's "$1,599<sup>00</sup>").
+PRICE_RE = re.compile(r'(\d{1,3}(?:,\d{3})+|\d+)(?:\s*\.\s*(\d{1,2})|\s+(\d{2})(?!\d))?')
+# Lines like "(357)" or "4.5" are review counts / ratings, not product names.
+JUNK_NAME_RE = re.compile(r'^[\s(\[]*[\d.,]+[)\]\s]*$')
+AMAZON_ASIN_RE = re.compile(r'/(?:dp|gp/product)/([A-Z0-9]{10})')
+TRACKING_PARAMS = ('ref', 'utm_', 'dib', 'qid', 'sr', 'keywords', 'crid', 'sprefix')
+
+
+def parse_price(text):
+    """'$1,099.99' -> 1099.99. Takes the first number, so ranges use the low end."""
+    if not text:
+        return None
+    # Prices split across elements come out as "$ 1,499 .99" or "$1,599 00".
+    m = PRICE_RE.search(' '.join(text.split()))
+    if not m:
+        return None
+    dollars = m.group(1).replace(',', '')
+    cents = m.group(2) or m.group(3) or '0'
+    return float(f"{dollars}.{cents}")
+
+
+def retailer_of(url):
+    host = urlparse(url).hostname or ''
+    return host.removeprefix('www.')
+
+
+def canonical_url(url):
+    """Strip per-search tracking junk so one product = one stable URL across runs."""
+    parsed = urlparse(url)
+    if 'amazon.' in (parsed.hostname or ''):
+        m = AMAZON_ASIN_RE.search(parsed.path)
+        if m:
+            return f"https://{parsed.hostname}/dp/{m.group(1)}"
+    # Elsewhere keep meaningful params (e.g. Newegg's ?Item=) and drop tracking ones.
+    query = '&'.join(kv for kv in parsed.query.split('&')
+                     if kv and not kv.lower().startswith(TRACKING_PARAMS))
+    return parsed._replace(query=query, fragment='').geturl()
+
+
+def _term_regex(term):
+    # "5070 ti" also matches "5070Ti" and "5070-Ti", but "ti" never matches inside "Edition".
+    parts = [re.escape(p) for p in term.split()]
+    return re.compile(r'(?<![a-z0-9])' + r'[\s\-]*'.join(parts) + r'(?![a-z0-9])', re.I)
+
+
+def name_matches(name, item):
+    """All `include` terms present and no `exclude` term present (case-insensitive)."""
+    if any(not _term_regex(t).search(name) for t in item.get('include', [])):
+        return False
+    if any(_term_regex(t).search(name) for t in item.get('exclude', [])):
+        return False
+    return True
+
+
+def as_list(value):
+    if not value:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def clean_text(text):
+    return ' '.join((text or '').split())

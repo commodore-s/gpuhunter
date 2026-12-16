@@ -1,0 +1,115 @@
+import io
+import json
+import unittest
+import urllib.error
+from unittest import mock
+
+import alerts
+from alerts import Notifier, evaluate
+from common import Listing
+
+SETTINGS = {'alert_drop_percent': 5}
+
+
+def listing(price=1000.0, in_stock=True):
+    return Listing('GPU', 'example.com', 'Some GPU', 'https://example.com/p', price, f'${price}', in_stock)
+
+
+def prev(price=1000.0, in_stock=True):
+    return {'price': price, 'in_stock': in_stock}
+
+
+class Evaluate(unittest.TestCase):
+    def test_first_sight_without_target_is_quiet(self):
+        self.assertIsNone(evaluate(listing(), None, {}, SETTINGS))
+
+    def test_first_sight_under_target(self):
+        self.assertEqual(evaluate(listing(900), None, {'max_price': 950}, SETTINGS)[0], 'under_max')
+
+    def test_first_sight_over_target(self):
+        self.assertIsNone(evaluate(listing(1000), None, {'max_price': 950}, SETTINGS))
+
+    def test_restock(self):
+        self.assertEqual(evaluate(listing(), prev(in_stock=False), {}, SETTINGS)[0], 'restock')
+
+    def test_still_in_stock_is_quiet(self):
+        self.assertIsNone(evaluate(listing(), prev(), {}, SETTINGS))
+
+    def test_out_of_stock_never_alerts(self):
+        self.assertIsNone(evaluate(listing(in_stock=False), prev(in_stock=False), {}, SETTINGS))
+
+    def test_no_price_never_alerts(self):
+        self.assertIsNone(evaluate(listing(price=None), prev(in_stock=False), {}, SETTINGS))
+
+    def test_crossed_under_target(self):
+        self.assertEqual(evaluate(listing(940), prev(990), {'max_price': 950}, SETTINGS)[0], 'under_max')
+
+    def test_already_under_target_is_quiet(self):
+        self.assertIsNone(evaluate(listing(930), prev(940), {'max_price': 950}, SETTINGS))
+
+    def test_drop_at_threshold(self):
+        self.assertEqual(evaluate(listing(950), prev(1000), {}, SETTINGS)[0], 'drop')
+
+    def test_small_drop_is_quiet(self):
+        self.assertIsNone(evaluate(listing(960), prev(1000), {}, SETTINGS))
+
+    def test_item_drop_percent_overrides_setting(self):
+        self.assertEqual(evaluate(listing(980), prev(1000), {'alert_drop_percent': 2}, SETTINGS)[0], 'drop')
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class Discord(unittest.TestCase):
+    def test_no_webhook_sends_nothing_but_calls_back(self):
+        seen = []
+        n = Notifier('', on_alert=lambda l, k, r: seen.append(k))
+        with mock.patch('urllib.request.urlopen') as urlopen:
+            self.assertFalse(n.deals([(listing(), 'restock', 'Back')]))
+        urlopen.assert_not_called()
+        self.assertEqual(seen, ['restock'])
+
+    def test_batches_of_ten_embeds(self):
+        sent = []
+
+        def fake_urlopen(req, timeout):
+            sent.append(json.loads(req.data))
+            self.assertNotIn('Python-urllib', req.get_header('User-agent'))
+            return FakeResponse(b'')
+
+        with mock.patch('urllib.request.urlopen', fake_urlopen):
+            ok = Notifier('https://discord.test/hook').deals([(listing(), 'drop', 'x')] * 23)
+        self.assertTrue(ok)
+        self.assertEqual([len(p['embeds']) for p in sent], [10, 10, 3])
+        self.assertEqual(sent[0]['embeds'][0]['fields'][0]['value'], '$1,000.00')
+
+    def test_rate_limit_is_retried(self):
+        calls = []
+
+        def fake_urlopen(req, timeout):
+            calls.append(1)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, 'slow down', {},
+                                             io.BytesIO(b'{"retry_after": 0}'))
+            return FakeResponse(b'')
+
+        with mock.patch('urllib.request.urlopen', fake_urlopen), mock.patch.object(alerts.time, 'sleep'):
+            self.assertTrue(Notifier('https://discord.test/hook').deals([(listing(), 'drop', 'x')]))
+        self.assertEqual(len(calls), 2)
+
+    def test_bad_webhook_reports_failure(self):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 404, 'nope', {}, io.BytesIO(b'Unknown Webhook'))
+
+        with mock.patch('urllib.request.urlopen', fake_urlopen), mock.patch.object(alerts, 'log') as logged:
+            self.assertFalse(Notifier('https://discord.test/hook').deals([(listing(), 'drop', 'x')]))
+        self.assertIn('HTTP 404', logged.call_args[0][0])
+
+
+if __name__ == '__main__':
+    unittest.main()

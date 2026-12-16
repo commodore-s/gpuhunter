@@ -1,0 +1,128 @@
+"""Config, CSV history and alert state on disk.
+
+Where files live:
+  * Command line: next to the code (or CONFIG_FILE / LOG_FILE / STATE_FILE env vars).
+  * Desktop app:  set_data_dir(%APPDATA%/GPUHunter), seeded from the bundled
+                  default config on first run.
+"""
+import csv
+import datetime
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from common import log
+
+# Code/resources dir. Inside a PyInstaller exe, bundled files live in sys._MEIPASS.
+BASE_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+DEFAULT_CONFIG = BASE_DIR / 'config.json'
+
+DATA_DIR = BASE_DIR
+CONFIG_FILE = Path(os.environ.get('CONFIG_FILE', BASE_DIR / 'config.json'))
+LOG_FILE = Path(os.environ.get('LOG_FILE', BASE_DIR / 'price_history.csv'))
+STATE_FILE = Path(os.environ.get('STATE_FILE', BASE_DIR / 'state.json'))
+
+CSV_HEADER = ['Timestamp', 'Item', 'Retailer', 'Product Name', 'URL', 'Price', 'Raw Price', 'In Stock']
+TS_FMT = '%Y-%m-%d %H:%M:%S'
+ALERT_HISTORY_MAX = 300
+
+
+class ConfigError(Exception):
+    pass
+
+
+def set_data_dir(path):
+    """Keep config/state/CSV in `path` (desktop app). Copies in the default
+    config the first time so a fresh install has stores already set up."""
+    global DATA_DIR, CONFIG_FILE, LOG_FILE, STATE_FILE
+    DATA_DIR = Path(path)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE = DATA_DIR / 'config.json'
+    LOG_FILE = DATA_DIR / 'price_history.csv'
+    STATE_FILE = DATA_DIR / 'state.json'
+    if not CONFIG_FILE.exists() and DEFAULT_CONFIG.exists():
+        shutil.copyfile(DEFAULT_CONFIG, CONFIG_FILE)
+    return DATA_DIR
+
+
+def now_str():
+    return datetime.datetime.now().strftime(TS_FMT)
+
+
+def _read_json(path, default):
+    if not path.exists():
+        return default
+    # utf-8-sig: Windows editors (Notepad, PowerShell) often save with a BOM.
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        try:
+            return json.load(f)
+        except json.JSONDecodeError as e:
+            # Fail loudly: silently treating a typo as "empty" hides the problem.
+            raise ConfigError(f"{path} is not valid JSON: {e}") from None
+
+
+def _write_json(path, data):
+    # Write-then-rename so a crash mid-write can't leave a corrupt file.
+    tmp = path.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def load_config():
+    cfg = _read_json(CONFIG_FILE, None)
+    if cfg is None:
+        raise ConfigError(f"Config file not found: {CONFIG_FILE}")
+    cfg.setdefault('settings', {})
+    cfg.setdefault('retailers', [])
+    cfg.setdefault('watchlist', [])
+    return cfg
+
+
+def save_config(cfg):
+    _write_json(CONFIG_FILE, cfg)
+
+
+def load_state():
+    state = _read_json(STATE_FILE, {})
+    state.setdefault('listings', {})
+    state.setdefault('health', {})
+    state.setdefault('alert_history', [])
+    return state
+
+
+def save_state(state):
+    state['alert_history'] = state.get('alert_history', [])[-ALERT_HISTORY_MAX:]
+    _write_json(STATE_FILE, state)
+
+
+def ensure_csv_header():
+    """Start a new CSV if the existing one uses an older column layout."""
+    if not LOG_FILE.exists():
+        return
+    with open(LOG_FILE, 'r', newline='', encoding='utf-8-sig') as f:
+        header = next(csv.reader(f), None)
+    if header != CSV_HEADER:
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        legacy = LOG_FILE.with_name(f"{LOG_FILE.stem}.legacy-{stamp}{LOG_FILE.suffix}")
+        LOG_FILE.rename(legacy)
+        log(f"[*] CSV columns changed; old log moved to {legacy.name}")
+
+
+def append_listings(listings):
+    if not listings:
+        return
+    ensure_csv_header()
+    file_exists = LOG_FILE.is_file()
+    ts = now_str()
+    # BOM on a new file so Excel reads it as UTF-8 (otherwise "RTX™" -> "RTXâ„¢").
+    with open(LOG_FILE, 'a', newline='', encoding='utf-8' if file_exists else 'utf-8-sig') as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(CSV_HEADER)
+        for l in listings:
+            writer.writerow([ts, l.item, l.retailer, l.name, l.url,
+                             '' if l.price is None else f"{l.price:.2f}",
+                             l.raw_price, l.in_stock])
