@@ -64,6 +64,18 @@ class RunOnce(unittest.TestCase):
         summary = monitor.run_once(config, state, self.notifier)
         return summary, state
 
+    def test_filters_edited_during_pass_apply_before_alerting(self):
+        # Pass 1 (no filter yet) saves a listing; then "Must contain" is set mid-pass.
+        self.run_pass({'shop': [gpu(999, False)]})
+        FakeScraper.results = {'shop': [gpu(999, True)]}
+        config = {'settings': {}, 'retailers': [STORE], 'watchlist': [ITEM]}
+        state = storage.load_state()
+        edited = [{**ITEM, 'include': ['5080']}]
+        summary = monitor.run_once(config, state, self.notifier, latest_watchlist=lambda: edited)
+        self.assertEqual(summary['alerts'], [])
+        self.assertEqual(summary['listings'], [])
+        self.assertEqual(state['listings'], {})  # stale dashboard entry removed too
+
     def test_restock_alerts_once(self):
         self.run_pass({'shop': [gpu(999, False)]})
         self.assertEqual(self.sent, [])

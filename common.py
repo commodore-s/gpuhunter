@@ -88,9 +88,18 @@ def _term_regex(term):
     return re.compile(r'(?<![a-z0-9])' + r'[\s\-]*'.join(parts) + r'(?![a-z0-9])', re.I)
 
 
+def required_terms(item):
+    """The item's `include` terms; if it has none, the model numbers in its search
+    (words with a digit, e.g. "5080" from "RTX 5080") so a blank filter can't let
+    every result through."""
+    if item.get('include'):
+        return item['include']
+    return [w for w in (item.get('query') or '').split() if any(c.isdigit() for c in w)]
+
+
 def name_matches(name, item):
-    """All `include` terms present and no `exclude` term present (case-insensitive)."""
-    if any(not _term_regex(t).search(name) for t in item.get('include', [])):
+    """All required terms present and no `exclude` term present (case-insensitive)."""
+    if any(not _term_regex(t).search(name) for t in required_terms(item)):
         return False
     if any(_term_regex(t).search(name) for t in item.get('exclude', [])):
         return False

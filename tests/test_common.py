@@ -79,6 +79,12 @@ class NameMatches(unittest.TestCase):
 
     def test_no_filters_matches_everything(self):
         self.assertTrue(name_matches('Anything at all', {}))
+        self.assertTrue(name_matches('Anything at all', {'query': 'steam deck'}))
+
+    def test_blank_include_falls_back_to_model_numbers_in_query(self):
+        item = {'query': 'RTX 5080', 'include': []}
+        self.assertTrue(name_matches('PNY GeForce RTX 5080 OC', item))
+        self.assertFalse(name_matches('MSI GeForce RTX 5070 Ti Gaming Trio', item))
 
 
 if __name__ == '__main__':

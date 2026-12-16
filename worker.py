@@ -117,7 +117,8 @@ class Worker:
                 on_alert=lambda l, k, r: self.events.put(('alert', (l, k, r))),
                 on_notice=lambda m: self.events.put(('notice', m)))
             summary = monitor.run_once(config, state, notifier,
-                                       should_stop=lambda: self._abort or self._quit.is_set())
+                                       should_stop=lambda: self._abort or self._quit.is_set(),
+                                       latest_watchlist=lambda: storage.load_config()['watchlist'])
             self.events.put(('pass_done', {'state': state, 'count': len(summary['listings']),
                                            'alerts': len(summary['alerts']),
                                            'stopped': summary['stopped']}))

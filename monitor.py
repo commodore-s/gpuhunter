@@ -17,7 +17,7 @@ import time
 
 import storage
 from alerts import Notifier, evaluate
-from common import Listing, log
+from common import Listing, log, name_matches
 
 MIN_INTERVAL_MINUTES = 5  # guard against a typo like 0.5 hammering every retailer
 
@@ -81,9 +81,29 @@ def _record_health(state, notifier, key, result_count, error, threshold, matched
         h.update(failures=0, alerted=False, last_error=None, last_ok=storage.now_str())
 
 
-def run_once(config, state, notifier, should_stop=lambda: False):
+def _apply_latest_filters(listings, state, watchlist):
+    """A pass takes minutes; if the watchlist was edited meanwhile (e.g. a "Must
+    contain" term added), judge the results by the filters as they are *now*.
+    Also drops saved listings that no longer fit their item, so the dashboard
+    doesn't keep showing them."""
+    items = {i.get('name'): i for i in watchlist}
+    fits = lambda item_name, name: item_name in items and name_matches(name or '', items[item_name])
+    kept = [l for l in listings if fits(l.item, l.name)]
+    if len(kept) < len(listings):
+        log(f"[*] Skipped {len(listings) - len(kept)} result(s) that don't match the "
+            "item's current filters (edited during the check)")
+    stale = [k for k, v in state['listings'].items() if not fits(v.get('item'), v.get('name'))]
+    for k in stale:
+        del state['listings'][k]
+    return kept
+
+
+def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlist=None):
     """One full pass over every enabled item x store. Updates `state` in place,
-    appends to the CSV, sends alerts. Returns a summary dict."""
+    appends to the CSV, sends alerts. Returns a summary dict.
+
+    latest_watchlist: optional callable returning the watchlist as saved right
+    now, read after scraping so edits made during the pass still apply."""
     settings = config['settings']
     items = enabled(config['watchlist'])
     retailers = enabled(config['retailers'])
@@ -128,8 +148,16 @@ def run_once(config, state, notifier, should_stop=lambda: False):
                     _record_health(state, notifier, key, 0, msg[:150], threshold)
 
     # --- Compare with last run, alert, persist ---------------------------------
+    watchlist = config['watchlist']
+    if latest_watchlist:
+        try:
+            watchlist = latest_watchlist()
+        except Exception as e:  # unreadable mid-edit: the pass's own copy will do
+            log(f"[?] Couldn't re-read the watchlist ({e}); using the one this check started with")
+    all_listings = _apply_latest_filters(all_listings, state, watchlist)
     alerts = []
     items_by_name = {i['name']: i for i in items}
+    items_by_name.update((i['name'], i) for i in watchlist if i.get('name') in items_by_name)
     now = storage.now_str()
     for l in all_listings:
         key = f"{l.item}|{l.url}"
@@ -184,7 +212,8 @@ def main():
             raise SystemExit(f"[-] {e}")
         started = time.monotonic()
         try:
-            run_once(config, state, make_notifier(config['settings']))
+            run_once(config, state, make_notifier(config['settings']),
+                     latest_watchlist=lambda: storage.load_config()['watchlist'])
         except Exception as e:
             log(f"[!] Run failed: {type(e).__name__}: {e}")
         log(f"[+] Pass complete in {time.monotonic() - started:.0f}s")
