@@ -58,7 +58,12 @@ def _embed(listing, kind, reason):
     return embed
 
 
+OUTBOX_MAX = 20  # undelivered messages kept for the next check
+
+
 def _post(webhook_url, payload):
+    """True if delivered; False if Discord refused it (bad webhook / payload:
+    retrying won't help); None if it couldn't be reached (worth retrying later)."""
     data = json.dumps(payload).encode('utf-8')
     req = urllib.request.Request(webhook_url, data=data, headers={
         'Content-Type': 'application/json',
@@ -75,11 +80,11 @@ def _post(webhook_url, payload):
                 time.sleep(float(retry) + 0.5)
                 continue
             log(f"[!] Discord webhook failed: HTTP {e.code} {e.read()[:200]!r}")
-            return False
-        except urllib.error.URLError as e:
-            log(f"[!] Discord webhook failed: {e.reason}")
-            return False
-    return False
+            return None if e.code == 429 or e.code >= 500 else False
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            log(f"[!] Discord webhook failed: {getattr(e, 'reason', e)}")
+            return None
+    return None
 
 
 class Notifier:
@@ -90,6 +95,21 @@ class Notifier:
         self.webhook_url = (webhook_url or '').strip() or None
         self.on_alert = on_alert
         self.on_notice = on_notice
+        self.unsent = []  # payloads Discord couldn't be reached for; saved for next check
+
+    def _send(self, payload):
+        result = _post(self.webhook_url, payload)
+        if result is None:
+            self.unsent = (self.unsent + [payload])[-OUTBOX_MAX:]
+        return bool(result)
+
+    def resend(self, payloads):
+        """Deliver messages a previous check couldn't (those still failing stay queued)."""
+        if not self.webhook_url or not payloads:
+            return
+        log(f"[*] Sending {len(payloads)} Discord message(s) that failed last time")
+        for payload in payloads:
+            self._send(payload)
 
     def deals(self, alerts):
         """alerts: list of (listing, kind, reason). Returns True if Discord accepted them."""
@@ -103,7 +123,7 @@ class Notifier:
         embeds = [_embed(*a) for a in alerts]
         ok = True
         for i in range(0, len(embeds), DISCORD_EMBEDS_PER_MESSAGE):
-            ok &= _post(self.webhook_url, {'embeds': embeds[i:i + DISCORD_EMBEDS_PER_MESSAGE]})
+            ok &= self._send({'embeds': embeds[i:i + DISCORD_EMBEDS_PER_MESSAGE]})
         return ok
 
     def text(self, message):
@@ -111,4 +131,4 @@ class Notifier:
         if self.on_notice:
             self.on_notice(message)
         if self.webhook_url:
-            _post(self.webhook_url, {'content': message[:1900]})
+            self._send({'content': message[:1900]})

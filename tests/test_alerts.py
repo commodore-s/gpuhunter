@@ -106,9 +106,20 @@ class Discord(unittest.TestCase):
         def fake_urlopen(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 404, 'nope', {}, io.BytesIO(b'Unknown Webhook'))
 
+        n = Notifier('https://discord.test/hook')
         with mock.patch('urllib.request.urlopen', fake_urlopen), mock.patch.object(alerts, 'log') as logged:
-            self.assertFalse(Notifier('https://discord.test/hook').deals([(listing(), 'drop', 'x')]))
+            self.assertFalse(n.deals([(listing(), 'drop', 'x')]))
         self.assertIn('HTTP 404', logged.call_args[0][0])
+        self.assertEqual(n.unsent, [])  # a dead webhook isn't worth retrying
+
+    def test_unreachable_discord_queues_for_retry(self):
+        def fake_urlopen(req, timeout):
+            raise urllib.error.URLError('no internet')
+
+        n = Notifier('https://discord.test/hook')
+        with mock.patch('urllib.request.urlopen', fake_urlopen), mock.patch.object(alerts, 'log'):
+            self.assertFalse(n.deals([(listing(), 'drop', 'x')]))
+        self.assertEqual(len(n.unsent), 1)
 
 
 if __name__ == '__main__':

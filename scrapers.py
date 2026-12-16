@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -36,11 +36,36 @@ class BrowserNotFound(Exception):
 
 
 class BlockedOrChanged(Exception):
-    """A store's results never appeared: blocked, or the page layout changed."""
+    """A store's results never appeared: blocked, or the page layout changed.
+    `blocked` is True when the page was recognisably a bot check / denial."""
+
+    def __init__(self, message, blocked=False):
+        super().__init__(message)
+        self.blocked = blocked
 
 
 BLOCK_TITLES = ('access denied', 'just a moment', 'robot or human', 'are you a robot',
                 'verify', 'attention required', 'captcha', 'blocked')
+# A bot-check page that clears itself (e.g. a Cloudflare "Just a moment...") gets
+# this long to turn into the real page before we give up on it.
+BLOCK_GRACE_S = 8
+# Not downloaded: prices and stock never depend on them, and they're most of a
+# results page's weight. A store can opt out with "load_images": true.
+SKIPPED_RESOURCES = frozenset({'image', 'media', 'font'})
+# Ad and tracking networks, blocked like an ad blocker would: on Best Buy alone
+# they're ~2 MB of scripts per page load and a lot of CPU, and none of them have
+# anything to do with prices or stock.
+SKIPPED_HOSTS = ('doubleclick.net', 'googlesyndication.com', 'googletagmanager.com',
+                 'google-analytics.com', 'googleadservices.com', 'adtrafficquality.google',
+                 'adsafeprotected.com', 'dv.tech', 'doubleverify.com', 'criteo.com', 'criteo.net',
+                 'ensighten.com', 'openxcdn.net', 'openx.net', 'analytics.yahoo.com',
+                 'facebook.net', 'facebook.com', 'bing.com', 'clarity.ms', 'hotjar.com',
+                 'amazon-adsystem.com', 'adnxs.com', 'taboola.com', 'pinterest.com', 'tiktok.com')
+
+
+def _skipped_host(url):
+    host = urlparse(url).hostname or ''
+    return any(host == h or host.endswith('.' + h) for h in SKIPPED_HOSTS)
 
 
 def _looks_blocked(title):
@@ -200,6 +225,16 @@ WALMART_NEXT_JS = r"""
 
 EXTRACTORS = {'newegg_state': NEWEGG_STATE_JS, 'walmart_next': WALMART_NEXT_JS}
 
+# Polled while a results page loads: 'ok' once a card exists, 'blocked' while the
+# title is a bot check, else false (still loading).
+PAGE_STATE_JS = r"""
+(cfg) => {
+  if (document.querySelector(cfg.item)) return 'ok';
+  const t = (document.title || '').toLowerCase();
+  return cfg.blocked.some(b => t.includes(b)) ? 'blocked' : false;
+}
+"""
+
 # How many cards currently show a price: used to wait until lazy-loaded cards settle.
 PRICED_COUNT_JS = r"""
 (cfg) => [...document.querySelectorAll(cfg.item)]
@@ -277,14 +312,17 @@ class BrowserScraper:
         self.browser_pref = browser
         self.headless = headless
         self.last_unloaded = 0
+        self._load_images = False
 
     def __enter__(self):
         opts = launch_options(self.browser_pref)
-        if opts.get('channel') == 'chromium' and not chromium_installed():
+        self._pw = sync_playwright().start()
+        if opts.get('channel') == 'chromium' and not Path(self._pw.chromium.executable_path).is_file():
+            self._pw.stop()
             log("Downloading Playwright's Chromium (one-time, ~150 MB)...")
             if not install_chromium() or not chromium_installed():
                 raise BrowserNotFound("Couldn't download Chromium - check the internet connection.")
-        self._pw = sync_playwright().start()
+            self._pw = sync_playwright().start()
         try:
             # channel='chromium' = the full browser in new headless mode, not the
             # stripped headless shell that bot protection spots straight away.
@@ -296,6 +334,7 @@ class BrowserScraper:
                 viewport={'width': 1920, 'height': 1080},
                 locale='en-US',
             )
+            self.context.route('**/*', self._route)
             self.page = self.context.new_page()
         except PlaywrightError as e:
             self._pw.stop()
@@ -311,6 +350,26 @@ class BrowserScraper:
             pass
         self._pw.stop()
 
+    def _route(self, route):
+        try:
+            request = route.request
+            if ((not self._load_images and request.resource_type in SKIPPED_RESOURCES)
+                    or _skipped_host(request.url)):
+                route.abort()
+            else:
+                route.continue_()
+        except PlaywrightError:
+            pass  # page navigated away / closed meanwhile
+
+    def recover(self):
+        """Fresh tab after an unexpected error (crashed or closed page), so one bad
+        page doesn't fail every search after it."""
+        try:
+            self.page.close()
+        except PlaywrightError:
+            pass
+        self.page = self.context.new_page()
+
     def search(self, retailer_cfg, item):
         """Search one retailer for one watchlist item. Returns (listings, result_count).
 
@@ -319,6 +378,7 @@ class BrowserScraper:
         """
         url = item_url(item, retailer_cfg)
         self.last_unloaded = 0
+        self._load_images = bool(retailer_cfg.get('load_images'))
         if retailer_cfg.get('result_price_selector'):
             return self._search_results_only(url, retailer_cfg, item)
 
@@ -351,12 +411,16 @@ class BrowserScraper:
             cards = self._load_results(url, retailer_cfg)
             card_count = max(card_count, len(cards))
             found, skipped, unknown = self._read_cards(cards, url, retailer_cfg, item)
+            gained = 0
             for l in found:
                 prev = merged.get(l.url)
                 # A priced reading beats a no-price "sold out" one.
                 if prev is None or (prev.price is None and l.price is not None):
                     merged[l.url] = l
-            if not unknown:
+                    gained += 1
+            # Done when everything loaded, or when a reload filled in nothing new:
+            # then the store is withholding those cards and more reloads won't help.
+            if not unknown or (attempt and not gained):
                 break
         listings = list(merged.values())[:limit]
         self.last_unloaded = unknown  # shown as "partly blocked" on the Stores tab
@@ -369,20 +433,7 @@ class BrowserScraper:
     def _load_results(self, url, retailer_cfg):
         page = self.page
         page.goto(url, timeout=60000, wait_until='domcontentloaded')
-        # 'attached': the first card may be hidden (carousel/sponsored) yet still valid.
-        wait_ms = retailer_cfg.get('wait_ms', 15000)
-        try:
-            page.wait_for_selector(retailer_cfg['item_selector'], state='attached', timeout=wait_ms)
-        except PlaywrightTimeout:
-            # Say what the page showed instead: "Access Denied" / a bot check / an
-            # empty search reads very differently from a bare timeout.
-            try:
-                title = clean_text(page.title())[:80]
-            except PlaywrightError:
-                title = ''
-            raise BlockedOrChanged(
-                f"no results after {wait_ms // 1000}s - page title: '{title or 'blank'}'"
-                + (" (the store is blocking automated browsers)" if _looks_blocked(title) else "")) from None
+        self._wait_for_cards(retailer_cfg)
         if retailer_cfg.get('settle_ms'):
             # JS-heavy pages render the card shells first and fill prices in after.
             page.wait_for_timeout(retailer_cfg['settle_ms'])
@@ -407,6 +458,42 @@ class BrowserScraper:
             'price': retailer_cfg.get('result_price_selector'),
             'idAttr': retailer_cfg.get('id_attribute'),
         })
+
+    def _wait_for_cards(self, retailer_cfg):
+        """Wait until a result card exists (attached: the first may be a hidden
+        carousel/sponsored card yet still valid). A bot-check page fails fast,
+        after a short grace period, instead of running out the whole wait."""
+        page = self.page
+        wait_ms = retailer_cfg.get('wait_ms', 15000)
+        deadline = time.monotonic() + wait_ms / 1000
+        cfg = {'item': retailer_cfg['item_selector'], 'blocked': list(BLOCK_TITLES)}
+        blocked_since = None
+        while True:
+            try:
+                status = page.evaluate(PAGE_STATE_JS, cfg)
+            except PlaywrightError:
+                status = False  # mid-navigation (e.g. a challenge redirecting)
+            if status == 'ok':
+                return
+            now = time.monotonic()
+            if status == 'blocked':
+                blocked_since = blocked_since or now
+            else:
+                blocked_since = None
+            if (blocked_since and now - blocked_since >= BLOCK_GRACE_S) or now >= deadline:
+                break
+            page.wait_for_timeout(400)
+        # Say what the page showed instead: "Access Denied" / a bot check / an
+        # empty search reads very differently from a bare timeout.
+        try:
+            title = clean_text(page.title())[:80]
+        except PlaywrightError:
+            title = ''
+        blocked = _looks_blocked(title)
+        waited = f"{BLOCK_GRACE_S}s" if blocked_since else f"{wait_ms // 1000}s"
+        raise BlockedOrChanged(
+            f"no results after {waited} - page title: '{title or 'blank'}'"
+            + (" (the store is blocking automated browsers)" if blocked else ""), blocked=blocked)
 
     def _wait_until_stable(self, retailer_cfg, max_wait=10.0):
         """Wait until the number of priced cards stops changing (max ~10 s)."""

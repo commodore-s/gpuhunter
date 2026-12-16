@@ -11,6 +11,8 @@ Discord webhook: settings.discord_webhook_url in config.json, or the
 DISCORD_WEBHOOK_URL environment variable (which wins if set).
 """
 import argparse
+import datetime
+import math
 import os
 import random
 import time
@@ -20,6 +22,27 @@ from alerts import Notifier, evaluate
 from common import Listing, log, name_matches
 
 MIN_INTERVAL_MINUTES = 5  # guard against a typo like 0.5 hammering every retailer
+STORE_GAP_S = (20, 40)    # seconds between two searches at the same store
+SEARCH_GAP_S = (1, 2.5)   # between searches at different stores
+HISTORY_SNAPSHOT_HOURS = 6  # unchanged listings still get a CSV row this often
+STALE_DAYS = 7
+
+
+def _pause(seconds, should_stop):
+    """Sleep in short steps so Stop / closing the app doesn't wait it out."""
+    steps = max(0, math.ceil(seconds / 0.5))
+    for i in range(steps):
+        if should_stop():
+            return
+        time.sleep(min(0.5, seconds - i * 0.5))
+
+
+def _age_s(timestamp):
+    """Seconds since a state timestamp; infinite if missing or unreadable."""
+    try:
+        return (datetime.datetime.now() - datetime.datetime.strptime(timestamp, storage.TS_FMT)).total_seconds()
+    except (TypeError, ValueError):
+        return math.inf
 
 
 def make_notifier(settings, **callbacks):
@@ -120,22 +143,38 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
             log(f"[-] {r.get('name')}: skipping, missing {', '.join(missing)}")
         else:
             scraped.append(r)
-    jobs = [(r, i) for r in scraped for i in items if applies(i, r)]
+    # Item by item, so one store's searches are spread across the pass instead of
+    # back to back: a second quick hit is what trips Walmart's and B&H's bot checks.
+    # Which item goes first rotates every pass: those stores often allow only one
+    # search per check, and this way that search isn't always the same item's.
+    turn = state.get('pass_count', 0) % len(items)
+    state['pass_count'] = state.get('pass_count', 0) + 1
+    ordered = items[turn:] + items[:turn]
+    jobs = [(r, i) for i in ordered for r in scraped if applies(i, r)]
     log(f"[*] Checking {len(items)} item(s) across {len(scraped)} store(s) ({len(jobs)} searches)")
+    notifier.resend(state.pop('outbox', []))
 
     all_listings = []
     if jobs:
-        from scrapers import BrowserScraper
+        from scrapers import BlockedOrChanged, BrowserScraper
+        last_hit, blocked = {}, set()
         with BrowserScraper(settings.get('browser', 'auto'),
                             headless=not settings.get('show_browser_window', False)) as browser:
             for n, (r, item) in enumerate(jobs):
                 if should_stop():
-                    log("[*] Stopped before finishing this check.")
-                    summary['stopped'] = True
                     break
-                if n:
-                    time.sleep(random.uniform(3, 8))  # don't fire searches back-to-back
                 key = f"{r['name']} / {item['name']}"
+                if r['name'] in blocked:
+                    # Asking again minutes later only prolongs the block; health is
+                    # left as the failed search recorded it.
+                    log(f"[*] {key}: skipped, the store blocked this check earlier")
+                    continue
+                # Different stores can follow each other quickly; the same store waits.
+                since = time.monotonic() - last_hit.get(r['name'], -1e9)
+                _pause(max(random.uniform(*STORE_GAP_S) - since, random.uniform(*SEARCH_GAP_S) if n else 0),
+                       should_stop)
+                if should_stop():
+                    break
                 log(f"[*] {key}")
                 try:
                     listings, count = browser.search(r, item)
@@ -146,6 +185,19 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
                     msg = str(e).splitlines()[0] if str(e) else type(e).__name__
                     log(f"    [!] {type(e).__name__}: {msg}")
                     _record_health(state, notifier, key, 0, msg[:150], threshold)
+                    if isinstance(e, BlockedOrChanged):
+                        if e.blocked:
+                            blocked.add(r['name'])
+                    else:
+                        try:
+                            browser.recover()
+                        except Exception as e2:
+                            log(f"    [!] Couldn't reopen the browser tab: {e2}")
+                finally:
+                    last_hit[r['name']] = time.monotonic()
+        if should_stop():
+            log("[*] Stopped before finishing this check.")
+            summary['stopped'] = True
 
     # --- Compare with last run, alert, persist ---------------------------------
     watchlist = config['watchlist']
@@ -159,6 +211,8 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
     items_by_name = {i['name']: i for i in items}
     items_by_name.update((i['name'], i) for i in watchlist if i.get('name') in items_by_name)
     now = storage.now_str()
+    snapshot_s = float(settings.get('history_snapshot_hours', HISTORY_SNAPSHOT_HOURS)) * 3600
+    to_log = []
     for l in all_listings:
         key = f"{l.item}|{l.url}"
         prev = state['listings'].get(key)
@@ -168,21 +222,35 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
             state['alert_history'].append({
                 'time': now, 'kind': verdict[0], 'reason': verdict[1], 'item': l.item,
                 'retailer': l.retailer, 'name': l.name, 'url': l.url, 'price': l.price})
+        # The CSV gets a row when something changed, plus a periodic snapshot -
+        # not every product every check (that was ~6 MB a day at 5 minutes).
+        last_logged = (prev or {}).get('last_logged')
+        changed = prev is None or prev.get('price') != l.price or prev.get('in_stock') != l.in_stock
+        if changed or snapshot_s <= 0 or _age_s(last_logged) >= snapshot_s:
+            to_log.append(l)
+            last_logged = now
         state['listings'][key] = {
             'item': l.item, 'retailer': l.retailer, 'name': l.name, 'url': l.url,
-            'price': l.price, 'in_stock': l.in_stock, 'last_seen': now,
+            'price': l.price, 'in_stock': l.in_stock, 'last_seen': now, 'last_logged': last_logged,
         }
     state['last_pass'] = now
+    # Products not seen for a week are gone from the store's results: drop them.
+    for k in [k for k, v in state['listings'].items() if _age_s(v.get('last_seen')) > STALE_DAYS * 86400]:
+        del state['listings'][k]
 
     for l in all_listings:
         stock = 'IN STOCK' if l.in_stock else 'OUT'
         price = f"${l.price:,.2f}" if l.price is not None else 'n/a'
         log(f"    {stock:8} {price:>10}  {l.retailer:16} {l.name[:60]}")
 
-    storage.append_listings(all_listings)
+    storage.append_listings(to_log)
     notifier.deals(alerts)
+    if notifier.unsent:
+        state['outbox'] = notifier.unsent  # Discord unreachable: try again next check
+        log(f"[!] {len(notifier.unsent)} Discord message(s) not delivered; will retry next check")
     storage.save_state(state)
-    log(f"[+] Logged {len(all_listings)} listing(s), {len(alerts)} alert(s)")
+    log(f"[+] Found {len(all_listings)} listing(s), {len(to_log)} new or changed logged, "
+        f"{len(alerts)} alert(s)")
     summary.update(listings=all_listings, alerts=alerts)
     return summary
 

@@ -4,6 +4,8 @@
         "check_interval_minutes": 30,
         "alert_drop_percent": 5,
         "health_alert_after": 3,
+        "_history_note": "The CSV gets a row whenever a listing's price or stock changes, plus a snapshot of unchanged listings this often (hours; 0 = every listing on every check).",
+        "history_snapshot_hours": 6,
         "discord_webhook_url": "",
         "_browser_note": "auto (Playwright's own Chromium - works best), edge, chrome, or a full path to a Chromium-based browser exe",
         "browser": "auto",

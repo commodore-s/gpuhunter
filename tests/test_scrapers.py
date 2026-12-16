@@ -1,5 +1,6 @@
 """Card parsing and stock logic, fed with the plain data READ_CARDS_JS returns."""
 import unittest
+from unittest import mock
 
 import scrapers
 from scrapers import BrowserScraper, _is_out_of_stock, item_url, launch_options
@@ -88,6 +89,27 @@ class ReadCards(unittest.TestCase):
         self.assertEqual(found, [('https://shop.test/p/9', 'RTX 5070 Ti')])
 
 
+class Retries(unittest.TestCase):
+    def run_loads(self, loads):
+        s = BrowserScraper()
+        calls = iter(loads)
+        s._load_results = lambda url, cfg: next(calls)
+        with mock.patch.object(scrapers, 'polite_pause'), mock.patch.object(scrapers, 'log'):
+            listings, _ = s._search_results_only(SEARCH_URL, RESULTS_CFG, ITEM)
+        return listings, len(loads) - len(list(calls))
+
+    def test_reload_merges_newly_loaded_cards(self):
+        unloaded = card('RTX 5070 Ti', href='/p/2', prices=('',), text='')
+        loads = [[card('RTX 5070 Ti'), unloaded], [card('RTX 5070 Ti'), card('RTX 5070 Ti', href='/p/2')]]
+        listings, used = self.run_loads(loads)
+        self.assertEqual((len(listings), used), (2, 2))
+
+    def test_stops_when_a_reload_adds_nothing(self):
+        same = [card('RTX 5070 Ti'), card('RTX 5070 Ti', href='/p/2', prices=('',), text='')]
+        listings, used = self.run_loads([same, same, same])
+        self.assertEqual((len(listings), used), (1, 2))  # not all 3 loads
+
+
 class StockText(unittest.TestCase):
     def test_explicit_out_beats_add_to_cart(self):
         # B&H shows "Add to Cart" on backordered items.
@@ -116,6 +138,13 @@ class BlockDetection(unittest.TestCase):
         for title in ('Access Denied', 'Just a moment...', 'Robot or human?'):
             self.assertTrue(scrapers._looks_blocked(title), title)
         self.assertFalse(scrapers._looks_blocked('rtx 5070 ti | Newegg.com'))
+
+    def test_ad_hosts_skipped_but_not_stores(self):
+        self.assertTrue(scrapers._skipped_host('https://securepubads.g.doubleclick.net/gampad/ads'))
+        self.assertTrue(scrapers._skipped_host('https://www.googletagmanager.com/gtm.js'))
+        for url in ('https://www.bestbuy.com/gateway/graphql', 'https://www.newegg.com/p/pl',
+                    'https://notdoubleclick.net/x'):
+            self.assertFalse(scrapers._skipped_host(url), url)
 
     def test_every_extractor_is_a_function(self):
         for name, js in scrapers.EXTRACTORS.items():

@@ -685,11 +685,16 @@ class App(ctk.CTk):
             text = f'Next check in {left // 60}:{left % 60:02d}'
         else:
             text = 'Idle'
-        self.status.configure(text=text)
-        self.btn_pause.configure(text='Resume' if w.paused else 'Pause')
-        self.btn_check.configure(state='disabled' if w.running else 'normal')
-        self.btn_stop.configure(state='normal' if w.running else 'disabled',
-                                fg_color='#b91c1c' if w.running else 'gray30')
+        # Only touch widgets whose look changed: every CTk configure() redraws.
+        view = (text, w.paused, w.running)
+        if view != getattr(self, '_last_view', None):
+            if view[1:] != getattr(self, '_last_view', (None,) * 3)[1:]:
+                self.btn_pause.configure(text='Resume' if w.paused else 'Pause')
+                self.btn_check.configure(state='disabled' if w.running else 'normal')
+                self.btn_stop.configure(state='normal' if w.running else 'disabled',
+                                        fg_color='#b91c1c' if w.running else 'gray30')
+            self.status.configure(text=text)
+            self._last_view = view
         if reschedule:
             self.after(1000, self._tick)
 

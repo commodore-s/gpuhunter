@@ -19,6 +19,8 @@ ITEM = {'name': 'GPU', 'query': 'gpu'}
 class FakeScraper:
     """Stands in for BrowserScraper; `results` maps store name -> listings or an exception."""
     results = {}
+    calls = []
+    recovered = 0
 
     def __init__(self, browser='auto', headless=True):
         self.last_unloaded = 0
@@ -29,7 +31,11 @@ class FakeScraper:
     def __exit__(self, *exc):
         return False
 
+    def recover(self):
+        FakeScraper.recovered += 1
+
     def search(self, retailer_cfg, item):
+        FakeScraper.calls.append((retailer_cfg['name'], item['name']))
         result = self.results[retailer_cfg['name']]
         if isinstance(result, Exception):
             raise result
@@ -57,12 +63,74 @@ class RunOnce(unittest.TestCase):
         self.notifier = Notifier(None, on_alert=lambda l, k, r: self.sent.append(k),
                                  on_notice=self.sent.append)
 
-    def run_pass(self, results, stores=(STORE,), threshold=2):
-        FakeScraper.results = results
-        config = {'settings': {'health_alert_after': threshold}, 'retailers': list(stores), 'watchlist': [ITEM]}
+    def run_pass(self, results, stores=(STORE,), threshold=2, items=(ITEM,), settings=None):
+        FakeScraper.results, FakeScraper.calls, FakeScraper.recovered = results, [], 0
+        config = {'settings': {'health_alert_after': threshold, **(settings or {})},
+                  'retailers': list(stores), 'watchlist': list(items)}
         state = storage.load_state()
         summary = monitor.run_once(config, state, self.notifier)
         return summary, state
+
+    def csv_rows(self):
+        with open(storage.LOG_FILE, encoding='utf-8-sig', newline='') as f:
+            return list(csv.reader(f))[1:]
+
+    def test_same_store_never_searched_back_to_back(self):
+        other = {**STORE, 'name': 'other'}
+        self.run_pass({'shop': [], 'other': []}, stores=(STORE, other),
+                      items=(ITEM, {'name': 'GPU2', 'query': 'gpu2'}))
+        self.assertEqual(FakeScraper.calls, [('shop', 'GPU'), ('other', 'GPU'),
+                                             ('shop', 'GPU2'), ('other', 'GPU2')])
+        storage.save_state(storage.load_state() | {'pass_count': 1})
+        self.run_pass({'shop': [], 'other': []}, stores=(STORE, other),
+                      items=(ITEM, {'name': 'GPU2', 'query': 'gpu2'}))
+        self.assertEqual(FakeScraper.calls[0], ('shop', 'GPU2'))  # next pass starts with the other item
+
+    def test_blocked_store_skipped_for_rest_of_pass(self):
+        from scrapers import BlockedOrChanged
+        items = (ITEM, {'name': 'GPU2', 'query': 'gpu2'})
+        self.run_pass({'shop': BlockedOrChanged('Access Denied', blocked=True)}, items=items)
+        self.assertEqual(FakeScraper.calls, [('shop', 'GPU')])
+        self.assertEqual(FakeScraper.recovered, 0)
+        # A layout change (not a block) still lets the next item try.
+        self.run_pass({'shop': BlockedOrChanged('no results', blocked=False)}, items=items)
+        self.assertEqual(len(FakeScraper.calls), 2)
+
+    def test_unexpected_error_reopens_tab(self):
+        self.run_pass({'shop': RuntimeError('Target crashed')})
+        self.assertEqual(FakeScraper.recovered, 1)
+
+    def test_csv_logs_changes_and_snapshots_only(self):
+        self.run_pass({'shop': [gpu(999, True)]})
+        self.run_pass({'shop': [gpu(999, True)]})          # unchanged: no row
+        self.assertEqual(len(self.csv_rows()), 1)
+        self.run_pass({'shop': [gpu(949, True)]})          # price changed: row
+        self.run_pass({'shop': [gpu(949, False)]})         # stock changed: row
+        self.assertEqual([r[5] for r in self.csv_rows()], ['999.00', '949.00', '949.00'])
+        self.run_pass({'shop': [gpu(949, False)]}, settings={'history_snapshot_hours': 0})
+        self.assertEqual(len(self.csv_rows()), 4)          # 0 = every check
+
+    def test_listings_unseen_for_a_week_are_dropped(self):
+        storage.save_state({'listings': {'GPU|old': {'item': 'GPU', 'name': 'Some GPU', 'url': 'old',
+                                                     'last_seen': '2020-01-01 00:00:00'}}})
+        _, state = self.run_pass({'shop': [gpu(999, True)]})
+        self.assertEqual(list(state['listings']), ['GPU|https://shop.test/p/1'])
+
+    def test_undelivered_discord_messages_retried_next_pass(self):
+        attempts = []
+        with mock.patch('alerts._post', lambda url, payload: attempts.append(payload) and None):
+            self.notifier = Notifier('https://discord.test/hook')
+            config = {'settings': {}, 'retailers': [STORE], 'watchlist': [{**ITEM, 'max_price': 1000}]}
+            FakeScraper.results = {'shop': [gpu(999, True)]}
+            state = storage.load_state()
+            monitor.run_once(config, state, self.notifier)
+            self.assertEqual(len(state['outbox']), 1)
+        with mock.patch('alerts._post', return_value=True) as post:
+            self.notifier = Notifier('https://discord.test/hook')
+            state = storage.load_state()
+            monitor.run_once(config, state, self.notifier)
+            post.assert_called_once()  # the old alert, and no new one (already announced)
+            self.assertNotIn('outbox', state)
 
     def test_filters_edited_during_pass_apply_before_alerting(self):
         # Pass 1 (no filter yet) saves a listing; then "Must contain" is set mid-pass.
