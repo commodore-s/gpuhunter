@@ -75,6 +75,14 @@ class ReadCards(unittest.TestCase):
         found, _, unknown = self.read([{**card('RTX 5070 Ti', prices=(), text=''), 'in_stock': False}])
         self.assertEqual((len(found), unknown, found[0].price), (1, 0, None))
 
+    def test_store_not_new_flag_respected_when_new_only(self):
+        # Walmart's isPreowned: a "Restored" item whose title may not say so.
+        cards = [{**card('RTX 5070 Ti', href='/p/1'), 'in_stock': True, 'not_new': True},
+                 {**card('RTX 5070 Ti', href='/p/2'), 'in_stock': True}]
+        found, skipped, _ = self.read(cards, item={**ITEM, 'new_only': True})
+        self.assertEqual(([l.url for l in found], skipped), (['https://shop.test/p/2'], 1))
+        self.assertEqual(len(self.read(cards)[0]), 2)  # option off: both kept
+
     def test_card_identified_by_attribute(self):
         # NVIDIA cards have no link: listing page + product ID, stable across checks.
         c = {**card('RTX 5070 Ti', href=None, text='Out of Stock'), 'id': '197105878044'}

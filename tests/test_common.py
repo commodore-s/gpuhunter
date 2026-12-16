@@ -88,6 +88,26 @@ class NameMatches(unittest.TestCase):
         self.assertFalse(name_matches('MSI GeForce RTX 5070 Ti Gaming Trio', item))
 
 
+class NewOnly(unittest.TestCase):
+    ITEM = {'include': ['5070 ti'], 'new_only': True}
+
+    def test_not_new_listings_skipped(self):
+        for name in ('ASUS RTX 5070 Ti (Renewed)', 'Refurbished MSI RTX 5070 Ti', 'RTX 5070 Ti - Used',
+                     'Open-Box RTX 5070 Ti', 'RTX 5070 Ti Pre-Owned', 'Restored RTX 5070 Ti',
+                     'RTX 5070 Ti Refreshed', 'Manufacturer Recertified RTX 5070 Ti'):
+            with self.subTest(name=name):
+                self.assertFalse(name_matches(name, self.ITEM))
+
+    def test_new_listings_kept(self):
+        for name in ('MSI GeForce RTX 5070 Ti 16G VENTUS 3X OC', 'RTX 5070 Ti Focused Cooling Edition',
+                     'RTX 5070 Ti, Used by pros'.replace('Used', 'Loved')):
+            with self.subTest(name=name):
+                self.assertTrue(name_matches(name, self.ITEM))
+
+    def test_off_by_default(self):
+        self.assertTrue(name_matches('ASUS RTX 5070 Ti (Renewed)', {'include': ['5070 ti']}))
+
+
 class QuietHours(unittest.TestCase):
     def at(self, hhmm):
         import datetime

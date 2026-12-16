@@ -230,6 +230,7 @@ WALMART_NEXT_JS = r"""
       prices: price ? ['$' + price.toFixed(2)] : [],
       text: '',
       in_stock: !(p.isOutOfStock === true || status === 'OUT_OF_STOCK'),
+      not_new: p.isPreowned === true,  // Walmart's own flag: "Restored", pre-owned
     };
   });
 }
@@ -567,7 +568,7 @@ class BrowserScraper:
             seen.add(product_url)
 
             name = clean_text(card.get('name')) or _fallback_name(card.get('text', ''))
-            if not name or not name_matches(name, item):
+            if not name or not name_matches(name, item) or (item.get('new_only') and card.get('not_new')):
                 skipped += 1
                 continue
 

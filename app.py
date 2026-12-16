@@ -231,27 +231,30 @@ class App(ctk.CTk):
                                   'Comma-separated; ALL must appear in the title')
         self.wl_exclude = labeled(form, 'Skip if contains', 4, ctk.CTkEntry(form),
                                   'Comma-separated; e.g. laptop, desktop, cable')
-        self.wl_max_price = labeled(form, 'Target price ($)', 5, ctk.CTkEntry(form),
+        self.wl_new_only = tk.BooleanVar(value=False)
+        labeled(form, 'Condition', 5, ctk.CTkCheckBox(form, text='New only', variable=self.wl_new_only),
+                'Skip refurbished, renewed, used, open-box')
+        self.wl_max_price = labeled(form, 'Target price ($)', 6, ctk.CTkEntry(form),
                                     'Alert when in stock at or below. Blank = no target')
-        self.wl_min_price = labeled(form, 'Minimum price ($)', 6, ctk.CTkEntry(form),
+        self.wl_min_price = labeled(form, 'Minimum price ($)', 7, ctk.CTkEntry(form),
                                     'Ignore anything cheaper (accessories, scams). Blank = none')
-        self.wl_max_items = labeled(form, 'Results per store', 7, ctk.CTkEntry(form), 'Default 10')
-        ctk.CTkLabel(form, text='Stores', anchor='w').grid(row=8, column=0, sticky='nw', pady=5)
+        self.wl_max_items = labeled(form, 'Results per store', 8, ctk.CTkEntry(form), 'Default 10')
+        ctk.CTkLabel(form, text='Stores', anchor='w').grid(row=9, column=0, sticky='nw', pady=5)
         self.wl_stores_frame = ctk.CTkFrame(form, fg_color='transparent')
-        self.wl_stores_frame.grid(row=8, column=1, columnspan=2, sticky='w', pady=5)
+        self.wl_stores_frame.grid(row=9, column=1, columnspan=2, sticky='w', pady=5)
         self.wl_store_vars = {}
-        self.wl_alert_stores = labeled(form, 'Alert only from', 9, ctk.CTkEntry(form),
+        self.wl_alert_stores = labeled(form, 'Alert only from', 10, ctk.CTkEntry(form),
                                        'Store names, comma-separated. Blank = any store')
-        self.wl_mentions = labeled(form, 'Discord mentions', 10, ctk.CTkEntry(form),
+        self.wl_mentions = labeled(form, 'Discord mentions', 11, ctk.CTkEntry(form),
                                    'Pinged for under-target alerts. Comma-separated user IDs,\n'
                                    'role:ID, everyone or here (names alone can\'t ping)')
-        ctk.CTkLabel(form, text='Store pages', anchor='w').grid(row=11, column=0, sticky='nw', pady=5)
+        ctk.CTkLabel(form, text='Store pages', anchor='w').grid(row=12, column=0, sticky='nw', pady=5)
         self.wl_urls = ctk.CTkTextbox(form, height=80)
-        self.wl_urls.grid(row=11, column=1, sticky='ew', pady=5)
+        self.wl_urls.grid(row=12, column=1, sticky='ew', pady=5)
         ctk.CTkLabel(form, text='One per line: store = URL\nFor stores without a\nworking search (e.g. msi)',
                      anchor='w', justify='left', text_color='gray60',
-                     font=ctk.CTkFont(size=11)).grid(row=11, column=2, sticky='nw', padx=10)
-        ctk.CTkButton(form, text='Save item', command=self._wl_save).grid(row=12, column=1, sticky='w', pady=12)
+                     font=ctk.CTkFont(size=11)).grid(row=12, column=2, sticky='nw', padx=10)
+        ctk.CTkButton(form, text='Save item', command=self._wl_save).grid(row=13, column=1, sticky='w', pady=12)
 
     def _wl_build_store_checks(self):
         for w in self.wl_store_vars.values():
@@ -304,6 +307,7 @@ class App(ctk.CTk):
         self._wl_set_entry(self.wl_max_price, it.get('max_price'))
         self._wl_set_entry(self.wl_max_items, it.get('max_items'))
         self._wl_set_entry(self.wl_min_price, it.get('min_price'))
+        self.wl_new_only.set(bool(it.get('new_only')))
         self._wl_set_entry(self.wl_alert_stores, ', '.join(it.get('alert_stores', [])))
         self._wl_set_entry(self.wl_mentions, ', '.join(it.get('discord_mentions', [])))
         only = it.get('retailers')
@@ -318,6 +322,7 @@ class App(ctk.CTk):
         self.selected_item = None
         self.wl_table.tree.selection_remove(self.wl_table.tree.selection())
         self.wl_enabled.set(True)
+        self.wl_new_only.set(False)
         for e in (self.wl_name, self.wl_query, self.wl_include, self.wl_exclude, self.wl_max_price,
                   self.wl_min_price, self.wl_max_items, self.wl_alert_stores, self.wl_mentions):
             e.delete(0, 'end')
@@ -361,7 +366,7 @@ class App(ctk.CTk):
         if any(i.get('name') == name for n, i in enumerate(wl) if n != self.selected_item):
             return messagebox.showwarning(APP_NAME, f'An item called "{name}" already exists.')
         item = dict(wl[self.selected_item]) if self.selected_item is not None else {}
-        item.update(enabled=self.wl_enabled.get(), name=name, query=query,
+        item.update(enabled=self.wl_enabled.get(), name=name, query=query, new_only=self.wl_new_only.get(),
                     include=split_list(self.wl_include.get()),
                     exclude=split_list(self.wl_exclude.get()), max_price=max_price)
         for key, value in (('max_items', max_items), ('urls', urls or None), ('min_price', min_price or None),

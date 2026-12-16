@@ -1,5 +1,6 @@
 """Shared data type and text helpers (no browser / network code here)."""
 import re
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Optional
@@ -12,7 +13,11 @@ _log_lock = threading.Lock()
 def log(message):
     """All engine output goes through here: printed for the CLI, and also passed
     to any sink the GUI registers (sinks are called from the worker thread)."""
-    print(message, flush=True)
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:  # a console that can't show e.g. "⚠️": show "?" instead of crashing
+        enc = getattr(sys.stdout, 'encoding', None) or 'ascii'
+        print(message.encode(enc, 'replace').decode(enc), flush=True)
     with _log_lock:
         sinks = list(_log_sinks)
     for sink in sinks:
@@ -98,11 +103,25 @@ def required_terms(item):
     return [w for w in (item.get('query') or '').split() if any(c.isdigit() for c in w)]
 
 
+# What a title says when the product isn't new. Whole words only ("used" never
+# matches "focused"); spacing/hyphen variants too ("open-box", "pre owned").
+NOT_NEW_TERMS = ('refurbished', 'refurb', 'renewed', 'refreshed', 'used', 'open box', 'pre owned',
+                 'recertified', 'reconditioned', 'remanufactured', 'restored', 'second hand')
+_NOT_NEW_RES = [_term_regex(t) for t in NOT_NEW_TERMS]
+
+
+def looks_not_new(name):
+    return any(r.search(name) for r in _NOT_NEW_RES)
+
+
 def name_matches(name, item):
-    """All required terms present and no `exclude` term present (case-insensitive)."""
+    """All required terms present, no `exclude` term present (case-insensitive),
+    and not a refurbished/used listing when the item is "New only"."""
     if any(not _term_regex(t).search(name) for t in required_terms(item)):
         return False
     if any(_term_regex(t).search(name) for t in item.get('exclude', [])):
+        return False
+    if item.get('new_only') and looks_not_new(name):
         return False
     return True
 
