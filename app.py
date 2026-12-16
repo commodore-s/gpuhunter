@@ -279,6 +279,10 @@ class App(ctk.CTk):
         LogFile.open(Path(self.data_dir) / 'gpuhunter.log')
         add_log_sink(LogFile.write)
         add_log_sink(lambda m: self.events.put(('log', m)))
+        try:
+            storage.sync_store_defaults()  # store fixes shipped in this version
+        except (storage.ConfigError, OSError) as e:
+            LogFile.write(f'[!] Could not update store settings: {e}')
         self.config_data = self._load_config_or_die()
         self.app_state = storage.load_state()
         self.current_job = ''

@@ -37,6 +37,14 @@ class CanonicalUrl(unittest.TestCase):
         url = 'https://www.newegg.com/p/N82E1?Item=N82E1&utm_source=x&ref=abc#reviews'
         self.assertEqual(canonical_url(url), 'https://www.newegg.com/p/N82E1?Item=N82E1')
 
+    def test_newegg_sponsored_tag_dropped(self):
+        # cm_sp changes with the ad slot each load; keeping it made one product
+        # look like a new one every check.
+        a = 'https://www.newegg.com/p/3D5-003E-00TS3?Item=9SIB11NKGF3235&cm_sp=SP-_-4033837-_--_-2-_-9'
+        b = 'https://www.newegg.com/p/3D5-003E-00TS3?Item=9SIB11NKGF3235&cm_sp=SP-_-4033837-_--_-2-_-12'
+        self.assertEqual(canonical_url(a), canonical_url(b))
+        self.assertEqual(canonical_url(a), 'https://www.newegg.com/p/3D5-003E-00TS3?Item=9SIB11NKGF3235')
+
     def test_retailer_of(self):
         self.assertEqual(retailer_of('https://www.bestbuy.com/site/x'), 'bestbuy.com')
         self.assertEqual(retailer_of('https://us-store.msi.com/x'), 'us-store.msi.com')

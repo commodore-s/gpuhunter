@@ -19,9 +19,10 @@
             "exclude": ["desktop", "laptop", "gaming pc", "prebuilt", "notebook", "water block", "waterblock", "backplate", "bracket", "cable"],
             "max_price": null,
             "max_items": 10,
-            "_urls_note": "Per-store pages for this item, for stores whose search doesn't work (MSI).",
+            "_urls_note": "Per-store pages for this item, for stores whose search doesn't work (MSI, NVIDIA).",
             "urls": {
-                "msi": "https://us-store.msi.com/Graphics-Cards/NVIDIA-GPU/RTX-5070Ti"
+                "msi": "https://us-store.msi.com/Graphics-Cards/NVIDIA-GPU/RTX-5070Ti",
+                "nvidia": "https://marketplace.nvidia.com/en-us/consumer/graphics-cards/?locale=en-us&page=1&limit=90"
             }
         },
         {
@@ -53,8 +54,9 @@
         },
         {
             "name": "newegg",
-            "_status": "verified 2026-12-15",
-            "search_url": "https://www.newegg.com/p/pl?d={query}",
+            "_status": "verified 2026-12-15. Reads the product data Newegg embeds in the page (exact price, in-stock flag); the CSS selectors are the fallback. Order=1 = lowest price first, so the top results stay stable between checks",
+            "search_url": "https://www.newegg.com/p/pl?d={query}&Order=1",
+            "extractor": "newegg_state",
             "item_selector": ".goods-container",
             "name_selector": "a.goods-title",
             "result_price_selector": ".goods-price-current",
@@ -116,16 +118,20 @@
         },
         {
             "name": "nvidia",
-            "enabled": false,
-            "_status": "DISABLED: marketplace.nvidia.com returns 'Access Denied' to the bot. Only sells Founders Editions (5090/5080/5070 - there is no 5070 Ti FE); in the US those are also sold via Best Buy, which is already watched",
-            "search_url": "https://marketplace.nvidia.com/en-us/consumer/graphics-cards/?locale=en-us&page=1&limit=12",
-            "item_selector": ".product-container",
-            "price_selector": ".price"
+            "_status": "verified 2026-12-15. No usable search, so no search_url: checked for watchlist items with a 'urls' entry for nvidia (the GPU catalogue). Only cards NVIDIA sells itself are read; 'Check Availability' cards just point to other stores. Cards have no links, so the UPC code identifies them. Reloading quickly gets the connection cut, so no retries",
+            "item_selector": ".cmp-product-col:has(.prd-nv-teaser-card)",
+            "name_selector": "h4.card-text",
+            "result_price_selector": ".nv-product-price",
+            "id_attribute": "data-upc-code",
+            "availability_text": ["out of stock", "sold out", "notify me", "coming soon"],
+            "wait_ms": 45000,
+            "settle_ms": 3000,
+            "scroll": true
         },
         {
             "name": "target",
             "enabled": false,
-            "_status": "DISABLED: product grid never renders within 6s (heavy JS); selectors unverified",
+            "_status": "DISABLED: shows a 'Press & hold to confirm you're a human' bot check (re-checked 2026-12-15)",
             "search_url": "https://www.target.com/s?searchTerm={query}",
             "item_selector": "[data-test='product-title']",
             "price_selector": "[data-test='product-price']"

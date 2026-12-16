@@ -44,7 +44,8 @@ PRICE_RE = re.compile(r'(\d{1,3}(?:,\d{3})+|\d+)(?:\s*\.\s*(\d{1,2})|\s+(\d{2})(
 # Lines like "(357)" or "4.5" are review counts / ratings, not product names.
 JUNK_NAME_RE = re.compile(r'^[\s(\[]*[\d.,]+[)\]\s]*$')
 AMAZON_ASIN_RE = re.compile(r'/(?:dp|gp/product)/([A-Z0-9]{10})')
-TRACKING_PARAMS = ('ref', 'utm_', 'dib', 'qid', 'sr', 'keywords', 'crid', 'sprefix')
+# cm_sp: Newegg's sponsored-slot tag, which changes with the slot position every load.
+TRACKING_PARAMS = ('ref', 'utm_', 'dib', 'qid', 'sr', 'keywords', 'crid', 'sprefix', 'cm_')
 
 
 def parse_price(text):

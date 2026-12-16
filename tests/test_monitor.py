@@ -114,6 +114,10 @@ class RunOnce(unittest.TestCase):
         self.assertTrue(monitor.applies({**ITEM, 'urls': {'msi': 'https://msi/cat'}}, msi))
         self.assertFalse(monitor.applies({**ITEM, 'retailers': ['shop']}, STORE | {'name': 'x'}))
 
+    def test_unknown_extractor_rejected(self):
+        self.assertEqual(monitor.validate_retailer({**STORE, 'extractor': 'newegg_state'}), [])
+        self.assertTrue(monitor.validate_retailer({**STORE, 'extractor': 'typo'}))
+
     def test_interval_floor(self):
         self.assertEqual(monitor.interval_minutes({'check_interval_minutes': 0.5}),
                          monitor.MIN_INTERVAL_MINUTES)

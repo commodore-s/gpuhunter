@@ -7,6 +7,7 @@ Where files live:
 """
 import csv
 import datetime
+import hashlib
 import json
 import os
 import shutil
@@ -83,6 +84,56 @@ def load_config():
 
 def save_config(cfg):
     _write_json(CONFIG_FILE, cfg)
+
+
+# Keys that are the user's choice, not part of a store's definition.
+_USER_STORE_KEYS = ('enabled', '_base')
+
+
+def _store_fingerprint(store):
+    core = {k: v for k, v in store.items() if k not in _USER_STORE_KEYS}
+    return hashlib.sha256(json.dumps(core, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def sync_store_defaults():
+    """Bring built-in store definitions (selectors, URLs) up to date with the ones
+    bundled in this version, so fixes reach existing installs - the config is
+    otherwise only copied on first run. Keeps each store's on/off choice. A store
+    the user edited (its definition no longer matches the version it came from)
+    is left alone. Stores the user added are untouched. Returns updated names."""
+    if not DEFAULT_CONFIG.exists() or DEFAULT_CONFIG.resolve() == CONFIG_FILE.resolve():
+        return []
+    bundled = _read_json(DEFAULT_CONFIG, {}).get('retailers', [])
+    cfg = load_config()
+    mine = {s.get('name'): i for i, s in enumerate(cfg['retailers'])}
+    changed, dirty = [], False
+    for store in bundled:
+        new_fp = _store_fingerprint(store)
+        i = mine.get(store['name'])
+        if i is None:
+            cfg['retailers'].append({**store, '_base': new_fp})
+            changed.append(store['name'])
+            continue
+        current = cfg['retailers'][i]
+        base = current.get('_base')
+        # No _base: from before this sync existed, when stores could only come from defaults.
+        untouched = base is None or _store_fingerprint(current) == base
+        if not untouched:
+            continue  # the user's own edits win
+        if _store_fingerprint(current) != new_fp:
+            updated = {**store, '_base': new_fp}
+            if 'enabled' in current:
+                updated['enabled'] = current['enabled']
+            cfg['retailers'][i] = updated
+            changed.append(store['name'])
+        elif base != new_fp:
+            current['_base'] = new_fp  # same definition; just record which version it is
+            dirty = True
+    if changed or dirty:
+        save_config(cfg)
+    if changed:
+        log(f"[*] Updated built-in store settings: {', '.join(changed)}")
+    return changed
 
 
 def load_state():

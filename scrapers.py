@@ -34,6 +34,18 @@ class BrowserNotFound(Exception):
     pass
 
 
+class BlockedOrChanged(Exception):
+    """A store's results never appeared: blocked, or the page layout changed."""
+
+
+BLOCK_TITLES = ('access denied', 'just a moment', 'robot or human', 'are you a robot',
+                'verify', 'attention required', 'captcha', 'blocked')
+
+
+def _looks_blocked(title):
+    return any(t in title.lower() for t in BLOCK_TITLES)
+
+
 def launch_options(pref):
     """Playwright launch kwargs for the Browser setting: 'auto' = Playwright's own
     Chromium (most reliable), 'edge'/'chrome' = the installed browser, or a path."""
@@ -116,14 +128,50 @@ READ_CARDS_JS = r"""
       if (t.length > name.length) name = t;
     }
   }
+  // Stores whose cards have no product link (NVIDIA) identify products by an attribute.
+  let id = null;
+  if (cfg.idAttr) {
+    const holder = card.matches(`[${cfg.idAttr}]`) ? card : card.querySelector(`[${cfg.idAttr}]`);
+    id = holder ? holder.getAttribute(cfg.idAttr) : null;
+  }
   return {
     href: link ? link.getAttribute('href') : null,
+    id,
     name,
     prices: cfg.price ? [...card.querySelectorAll(cfg.price)].map(e => e.innerText || '') : [],
     text: card.innerText || '',
   };
 })
 """
+
+# Newegg embeds the search results as data (window.__initialState__.Products) and
+# renders the page from it: exact price, a real in-stock flag and a stable item
+# number, with no visual text to interpret. Each product's link is taken from the
+# rendered card for the same item number.
+NEWEGG_STATE_JS = r"""
+() => {
+  const state = window.__initialState__;
+  if (!state || !Array.isArray(state.Products)) return null;
+  const links = [...document.querySelectorAll('.goods-container a.goods-title')].map(a => a.href);
+  return state.Products.map(p => {
+    const cell = p.ItemCell || {};
+    const item = cell.Item || '';
+    const n82 = 'N82E168' + item.replace(/-/g, '');
+    const href = links.find(h => h.includes('/p/' + n82) || h.includes('Item=' + item) || h.includes('/p/' + item))
+      || (/^\d{2}-\d{3}-\d{3}$/.test(item) ? 'https://www.newegg.com/p/' + n82 : null);
+    const price = cell.FinalPrice;
+    return {
+      href,
+      name: (cell.Description || {}).Title || '',
+      prices: price ? ['$' + Number(price).toFixed(2)] : [],
+      text: '',
+      in_stock: cell.Instock === true,
+    };
+  });
+}
+"""
+
+EXTRACTORS = {'newegg_state': NEWEGG_STATE_JS}
 
 # How many cards currently show a price: used to wait until lazy-loaded cards settle.
 PRICED_COUNT_JS = r"""
@@ -295,7 +343,19 @@ class BrowserScraper:
         page = self.page
         page.goto(url, timeout=60000, wait_until='domcontentloaded')
         # 'attached': the first card may be hidden (carousel/sponsored) yet still valid.
-        page.wait_for_selector(retailer_cfg['item_selector'], state='attached', timeout=15000)
+        wait_ms = retailer_cfg.get('wait_ms', 15000)
+        try:
+            page.wait_for_selector(retailer_cfg['item_selector'], state='attached', timeout=wait_ms)
+        except PlaywrightTimeout:
+            # Say what the page showed instead: "Access Denied" / a bot check / an
+            # empty search reads very differently from a bare timeout.
+            try:
+                title = clean_text(page.title())[:80]
+            except PlaywrightError:
+                title = ''
+            raise BlockedOrChanged(
+                f"no results after {wait_ms // 1000}s - page title: '{title or 'blank'}'"
+                + (" (the store is blocking automated browsers)" if _looks_blocked(title) else "")) from None
         if retailer_cfg.get('settle_ms'):
             # JS-heavy pages render the card shells first and fill prices in after.
             page.wait_for_timeout(retailer_cfg['settle_ms'])
@@ -305,11 +365,20 @@ class BrowserScraper:
                 page.mouse.wheel(0, 1200)
                 page.wait_for_timeout(700)
             self._wait_until_stable(retailer_cfg)
+        extractor = retailer_cfg.get('extractor')
+        if extractor:
+            cards = page.evaluate(EXTRACTORS[extractor])
+            if cards is not None:
+                return cards
+            # Page data missing (site redesign?): reading the visible cards still works.
+            log(f"    [?] {retailer_cfg['name']}: page data for '{extractor}' not found; "
+                "reading the visible cards instead")
         return page.evaluate(READ_CARDS_JS, {
             'item': retailer_cfg['item_selector'],
             'link': retailer_cfg.get('link_selector', 'a[href]'),
             'name': retailer_cfg.get('name_selector'),
             'price': retailer_cfg.get('result_price_selector'),
+            'idAttr': retailer_cfg.get('id_attribute'),
         })
 
     def _wait_until_stable(self, retailer_cfg, max_wait=10.0):
@@ -336,6 +405,10 @@ class BrowserScraper:
 
         for card in cards:
             href = card.get('href')
+            if (not href or href.startswith(('#', 'javascript:'))) and card.get('id'):
+                # No product link on the card: the listing page plus the product's ID
+                # is a stable key, and opens the right page from an alert.
+                href = f"{url}{'&' if '?' in url else '?'}item={quote_plus(card['id'])}"
             if not href or href.startswith(('#', 'javascript:')):
                 # On stores that fill cards in after load (those with `retries`), a card
                 # with no link yet is an unloaded placeholder: count it so we retry.
@@ -352,7 +425,12 @@ class BrowserScraper:
                 skipped += 1
                 continue
 
-            if result_price_mode:
+            if 'in_stock' in card:
+                # Structured page data: the store's own stock flag, nothing to guess.
+                raw, price = _first_price(card.get('prices', []))
+                found.append(Listing(item['name'], retailer_of(product_url), name,
+                                     product_url, price, raw, bool(card['in_stock'])))
+            elif result_price_mode:
                 raw, price = _first_price(card.get('prices', []))
                 text = card.get('text', '')
                 if price is None and not _says_out_of_stock(text, retailer_cfg):

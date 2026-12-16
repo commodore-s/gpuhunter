@@ -62,6 +62,26 @@ class ReadCards(unittest.TestCase):
         found, _, _ = self.read(cards, item={**ITEM, 'max_items': 4})
         self.assertEqual(len(found), 4)
 
+    def test_structured_stock_flag_wins(self):
+        # Newegg page data: the store's own flag, even with no stock wording at all.
+        cards = [{**card('RTX 5070 Ti', href='/p/1', text=''), 'in_stock': False},
+                 {**card('RTX 5070 Ti', href='/p/2', text='Sold Out'), 'in_stock': True}]
+        found, _, unknown = self.read(cards)
+        self.assertEqual([(l.in_stock, l.price) for l in found], [(False, 999.99), (True, 999.99)])
+        self.assertEqual(unknown, 0)
+
+    def test_structured_card_without_price_is_recorded(self):
+        found, _, unknown = self.read([{**card('RTX 5070 Ti', prices=(), text=''), 'in_stock': False}])
+        self.assertEqual((len(found), unknown, found[0].price), (1, 0, None))
+
+    def test_card_identified_by_attribute(self):
+        # NVIDIA cards have no link: listing page + product ID, stable across checks.
+        c = {**card('RTX 5070 Ti', href=None, text='Out of Stock'), 'id': '197105878044'}
+        found, _, _ = self.read([c, {**c}])  # same product twice -> one listing
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].url, 'https://shop.test/search?q=x&item=197105878044')
+        self.assertFalse(found[0].in_stock)
+
     def test_product_page_mode_returns_urls(self):
         cfg = {'name': 'shop', 'price_selector': '.price'}
         found, _, _ = self.read([card('RTX 5070 Ti', href='/p/9?ref=x')], cfg=cfg)
@@ -89,6 +109,17 @@ class Urls(unittest.TestCase):
         item = {'query': 'x', 'urls': {'msi': 'https://msi/cat'}}
         self.assertEqual(item_url(item, {'name': 'msi'}), 'https://msi/cat')
         self.assertIsNone(item_url({'query': 'x'}, {'name': 'msi'}))
+
+
+class BlockDetection(unittest.TestCase):
+    def test_titles(self):
+        for title in ('Access Denied', 'Just a moment...', 'Robot or human?'):
+            self.assertTrue(scrapers._looks_blocked(title), title)
+        self.assertFalse(scrapers._looks_blocked('rtx 5070 ti | Newegg.com'))
+
+    def test_every_extractor_is_a_function(self):
+        for name, js in scrapers.EXTRACTORS.items():
+            self.assertTrue(js.strip().startswith('()'), name)
 
 
 class BrowserSetting(unittest.TestCase):

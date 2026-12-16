@@ -53,6 +53,10 @@ def validate_retailer(r):
     missing = [k for k in ('name', 'item_selector') if not r.get(k)]
     if not r.get('result_price_selector') and not r.get('price_selector'):
         missing.append('result_price_selector or price_selector')
+    if r.get('extractor'):
+        from scrapers import EXTRACTORS
+        if r['extractor'] not in EXTRACTORS:
+            missing.append(f"a known extractor (one of {', '.join(EXTRACTORS)})")
     return missing
 
 
