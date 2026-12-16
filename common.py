@@ -42,6 +42,7 @@ class Listing:
     raw_price: str
     in_stock: bool
     store: str = ''      # store (retailer config) name, e.g. "bestbuy"
+    not_new: bool = False  # the store's own data says refurbished / open box / pre-owned
 
 
 # Dollars, then optional cents written as ".99", " .99" (split elements) or " 99"

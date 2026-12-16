@@ -34,8 +34,11 @@ class FakeScraper:
     def recover(self):
         FakeScraper.recovered += 1
 
+    skip_not_new = set()
+
     def search(self, retailer_cfg, item):
         FakeScraper.calls.append((retailer_cfg['name'], item['name']))
+        self.skipped_not_new = set(self.skip_not_new)
         result = self.results[retailer_cfg['name']]
         if isinstance(result, Exception):
             raise result
@@ -186,6 +189,27 @@ class RunOnce(unittest.TestCase):
         self.assertFalse(monitor.listing_is_stale(entry, state))
         state['health']['shop / GPU']['last_ok'] = '2999-01-01 00:00:00'  # searched, not found
         self.assertTrue(monitor.listing_is_stale(entry, state))
+
+    def test_new_only_drops_store_flagged_refurbished(self):
+        refurb = Listing('GPU', 'shop.test', 'Some GPU', 'https://shop.test/p/9', 1249.99, '$1249.99', True,
+                         not_new=True)
+        _, state = self.run_pass({'shop': [refurb, gpu(1299, True)]})
+        self.assertEqual(len(state['listings']), 2)              # option off: both tracked
+        self.assertTrue(state['listings']['GPU|https://shop.test/p/9']['not_new'])
+        _, state = self.run_pass({'shop': [refurb, gpu(1299, True)]}, items=({**ITEM, 'new_only': True},))
+        self.assertEqual(list(state['listings']), ['GPU|https://shop.test/p/1'])
+
+    def test_saved_copy_dropped_when_scraper_skips_it(self):
+        # Saved before "New only" existed (no flag); now the scraper skips it as not new.
+        storage.save_state({'listings': {'GPU|https://shop.test/p/9': {
+            'item': 'GPU', 'store': 'shop', 'name': 'Some GPU', 'url': 'https://shop.test/p/9',
+            'price': 1249.99, 'in_stock': True, 'last_seen': storage.now_str()}}})
+        FakeScraper.skip_not_new = {'https://shop.test/p/9'}
+        try:
+            _, state = self.run_pass({'shop': [gpu(1299, True)]}, items=({**ITEM, 'new_only': True},))
+        finally:
+            FakeScraper.skip_not_new = set()
+        self.assertEqual(list(state['listings']), ['GPU|https://shop.test/p/1'])
 
     def test_restock_alerts_once(self):
         self.run_pass({'shop': [gpu(999, False)]})

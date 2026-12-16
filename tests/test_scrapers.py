@@ -79,9 +79,12 @@ class ReadCards(unittest.TestCase):
         # Walmart's isPreowned: a "Restored" item whose title may not say so.
         cards = [{**card('RTX 5070 Ti', href='/p/1'), 'in_stock': True, 'not_new': True},
                  {**card('RTX 5070 Ti', href='/p/2'), 'in_stock': True}]
-        found, skipped, _ = self.read(cards, item={**ITEM, 'new_only': True})
+        s = BrowserScraper()
+        found, skipped, _ = s._read_cards(cards, SEARCH_URL, RESULTS_CFG, {**ITEM, 'new_only': True})
         self.assertEqual(([l.url for l in found], skipped), (['https://shop.test/p/2'], 1))
-        self.assertEqual(len(self.read(cards)[0]), 2)  # option off: both kept
+        self.assertEqual(s.skipped_not_new, {'https://shop.test/p/1'})  # so a saved copy can be dropped
+        kept = self.read(cards)[0]  # option off: both kept, flag carried on the listing
+        self.assertEqual([l.not_new for l in kept], [True, False])
 
     def test_card_identified_by_attribute(self):
         # NVIDIA cards have no link: listing page + product ID, stable across checks.

@@ -131,16 +131,17 @@ def _apply_latest_filters(listings, state, watchlist):
     doesn't keep showing them."""
     items = {i.get('name'): i for i in watchlist}
 
-    def fits(item_name, name, price):
+    def fits(item_name, name, price, not_new=False):
         item = items.get(item_name)
-        return item is not None and name_matches(name or '', item) and price_ok(price, item)
+        return (item is not None and name_matches(name or '', item) and price_ok(price, item)
+                and not (item.get('new_only') and not_new))
 
-    kept = [l for l in listings if fits(l.item, l.name, l.price)]
+    kept = [l for l in listings if fits(l.item, l.name, l.price, l.not_new)]
     if len(kept) < len(listings):
-        log(f"[*] Skipped {len(listings) - len(kept)} result(s) under the item's minimum price "
-            "or not matching filters edited during the check")
+        log(f"[*] Skipped {len(listings) - len(kept)} result(s) under the item's minimum price, "
+            "not new, or not matching filters edited during the check")
     stale = [k for k, v in state['listings'].items()
-             if not fits(v.get('item'), v.get('name'), v.get('price'))]
+             if not fits(v.get('item'), v.get('name'), v.get('price'), v.get('not_new', False))]
     for k in stale:
         del state['listings'][k]
     return kept
@@ -214,6 +215,8 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
                     for l in listings:
                         l.store = r['name']
                     all_listings.extend(listings)
+                    for url in getattr(browser, 'skipped_not_new', ()):
+                        state['listings'].pop(f"{item['name']}|{url}", None)
                     _record_health(state, notifier, key, count, None, threshold,
                                    matched=len(listings), unloaded=browser.last_unloaded)
                 except Exception as e:
@@ -269,6 +272,7 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
             last_logged = now
         state['listings'][key] = {
             'item': l.item, 'store': l.store, 'retailer': l.retailer, 'name': l.name, 'url': l.url,
+            'not_new': l.not_new,
             'price': l.price, 'in_stock': l.in_stock, 'last_seen': now, 'last_logged': last_logged,
         }
     state['last_pass'] = now

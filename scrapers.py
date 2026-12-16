@@ -196,12 +196,16 @@ NEWEGG_STATE_JS = r"""
     const href = links.find(h => h.includes('/p/' + n82) || h.includes('Item=' + item) || h.includes('/p/' + item))
       || (/^\d{2}-\d{3}-\d{3}$/.test(item) ? 'https://www.newegg.com/p/' + n82 : null);
     const price = cell.FinalPrice;
+    // Condition isn't in the title: Newegg flags it. ProductType 1 = new,
+    // 2 = refurbished ("Refreshed"), 3 = open box (IsRefurbished is false for those).
+    const feature = cell.Feature || {};
     return {
       href,
       name: (cell.Description || {}).Title || '',
       prices: price ? ['$' + Number(price).toFixed(2)] : [],
       text: '',
       in_stock: cell.Instock === true,
+      not_new: feature.IsRefurbished === true || [2, 3].includes(feature.ProductType),
     };
   });
 }
@@ -329,6 +333,7 @@ class BrowserScraper:
         self.headless = headless
         self.profile_dir = Path(profile_dir) if profile_dir else None
         self.last_unloaded = 0
+        self.skipped_not_new = set()  # product URLs the last search skipped as not new
         self.browser = self.context = None
 
     def __enter__(self):
@@ -412,6 +417,7 @@ class BrowserScraper:
         """
         url = item_url(item, retailer_cfg)
         self.last_unloaded = 0
+        self.skipped_not_new = set()
         if retailer_cfg.get('result_price_selector'):
             return self._search_results_only(url, retailer_cfg, item)
 
@@ -568,7 +574,13 @@ class BrowserScraper:
             seen.add(product_url)
 
             name = clean_text(card.get('name')) or _fallback_name(card.get('text', ''))
-            if not name or not name_matches(name, item) or (item.get('new_only') and card.get('not_new')):
+            if not name or not name_matches(name, item):
+                skipped += 1
+                continue
+            if item.get('new_only') and card.get('not_new'):
+                # Refurbished / open box per the store's own data: noted so a copy saved
+                # before "New only" was ticked is dropped from the dashboard too.
+                self.skipped_not_new.add(product_url)
                 skipped += 1
                 continue
 
@@ -579,7 +591,8 @@ class BrowserScraper:
                 # Structured page data: the store's own stock flag, nothing to guess.
                 raw, price = _first_price(card.get('prices', []))
                 found.append(Listing(item['name'], retailer_of(product_url), name,
-                                     product_url, price, raw, bool(card['in_stock'])))
+                                     product_url, price, raw, bool(card['in_stock']),
+                                     not_new=bool(card.get('not_new'))))
             elif result_price_mode:
                 raw, price = _first_price(card.get('prices', []))
                 text = card.get('text', '')
