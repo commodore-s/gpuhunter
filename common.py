@@ -73,6 +73,9 @@ def canonical_url(url):
         m = AMAZON_ASIN_RE.search(parsed.path)
         if m:
             return f"https://{parsed.hostname}/dp/{m.group(1)}"
+    if 'walmart.' in (parsed.hostname or '') and parsed.path.startswith('/ip/'):
+        # /ip/<name>/<id> is the product; the query is all badges/tracking that changes.
+        return parsed._replace(query='', fragment='').geturl()
     # Elsewhere keep meaningful params (e.g. Newegg's ?Item=) and drop tracking ones.
     query = '&'.join(kv for kv in parsed.query.split('&')
                      if kv and not kv.lower().startswith(TRACKING_PARAMS))

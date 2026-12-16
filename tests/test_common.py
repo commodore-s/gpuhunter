@@ -45,6 +45,16 @@ class CanonicalUrl(unittest.TestCase):
         self.assertEqual(canonical_url(a), canonical_url(b))
         self.assertEqual(canonical_url(a), 'https://www.newegg.com/p/3D5-003E-00TS3?Item=9SIB11NKGF3235')
 
+    def test_walmart_badges_dropped(self):
+        a = 'https://www.walmart.com/ip/MSI-RTX-5070-Ti/16103918198?classType=REGULAR&athbdg=L1200&from=/search'
+        b = 'https://www.walmart.com/ip/MSI-RTX-5070-Ti/16103918198?classType=REGULAR&from=/search'
+        self.assertEqual(canonical_url(a), 'https://www.walmart.com/ip/MSI-RTX-5070-Ti/16103918198')
+        self.assertEqual(canonical_url(a), canonical_url(b))
+
+    def test_walmart_split_price(self):
+        self.assertEqual(parse_price('$ 1,599 95'), 1599.95)
+        self.assertEqual(parse_price('$ 879 99'), 879.99)
+
     def test_retailer_of(self):
         self.assertEqual(retailer_of('https://www.bestbuy.com/site/x'), 'bestbuy.com')
         self.assertEqual(retailer_of('https://us-store.msi.com/x'), 'us-store.msi.com')

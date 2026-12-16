@@ -110,11 +110,16 @@
         },
         {
             "name": "walmart",
-            "enabled": false,
-            "_status": "DISABLED: shows a 'Robot or human? press and hold' CAPTCHA to the bot; selectors unverified",
+            "_status": "verified 2026-12-15. Read from the search page only: product pages are blocked, and several quick loads bring up a 'Robot or human?' check, so no retries. Cards without 'Add' or 'Out of stock' are usually multi-seller listings and count as in stock",
             "search_url": "https://www.walmart.com/search?q={query}",
             "item_selector": "[data-item-id]",
-            "price_selector": "[itemprop='price']"
+            "name_selector": "[data-automation-id='product-title']",
+            "link_selector": "a[href*='/ip/']",
+            "result_price_selector": "[data-testid='ugpp-main-price']",
+            "availability_text": ["out of stock", "not available", "unavailable"],
+            "wait_ms": 25000,
+            "settle_ms": 2000,
+            "scroll": true
         },
         {
             "name": "nvidia",
