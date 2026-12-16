@@ -170,7 +170,35 @@ NEWEGG_STATE_JS = r"""
 }
 """
 
-EXTRACTORS = {'newegg_state': NEWEGG_STATE_JS}
+# Walmart's search page is a Next.js app: the results arrive as JSON in the
+# __NEXT_DATA__ script. Only the first stack is the actual search results; later
+# stacks are "Other options to consider" / "Highly rated" carousels. The data
+# carries Walmart's own stock flag, so multi-seller cards don't need guessing.
+WALMART_NEXT_JS = r"""
+() => {
+  const el = document.getElementById('__NEXT_DATA__');
+  if (!el) return null;
+  let stacks;
+  try {
+    stacks = JSON.parse(el.textContent).props.pageProps.initialData.searchResult.itemStacks;
+  } catch (e) { return null; }
+  if (!Array.isArray(stacks) || !stacks.length) return null;
+  return (stacks[0].items || []).filter(p => p.__typename === 'Product').map(p => {
+    const price = typeof p.price === 'number' ? p.price : null;
+    const status = ((p.availabilityStatusV2 || {}).value || p.availabilityStatus || '').toUpperCase();
+    return {
+      href: p.canonicalUrl ? new URL(p.canonicalUrl, location.origin).href : null,
+      id: p.usItemId || null,
+      name: p.name || '',
+      prices: price ? ['$' + price.toFixed(2)] : [],
+      text: '',
+      in_stock: !(p.isOutOfStock === true || status === 'OUT_OF_STOCK'),
+    };
+  });
+}
+"""
+
+EXTRACTORS = {'newegg_state': NEWEGG_STATE_JS, 'walmart_next': WALMART_NEXT_JS}
 
 # How many cards currently show a price: used to wait until lazy-loaded cards settle.
 PRICED_COUNT_JS = r"""
