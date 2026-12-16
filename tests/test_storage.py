@@ -46,6 +46,17 @@ class SyncStoreDefaults(unittest.TestCase):
         self.assertEqual(storage.sync_store_defaults(), ['shop'])
         self.assertEqual(self.stores()['shop']['item_selector'], '.new')
 
+    def test_check_interval_is_a_choice_not_an_edit(self):
+        self.write(self.bundled, [OLD])
+        self.write(self.user, [OLD])
+        storage.sync_store_defaults()
+        mine = {**self.stores()['shop'], 'interval_minutes': 20}  # set on the Stores tab
+        self.write(self.user, [mine])
+        self.write(self.bundled, [NEW])
+        self.assertEqual(storage.sync_store_defaults(), ['shop'])  # still gets the fix...
+        s = self.stores()['shop']
+        self.assertEqual((s['item_selector'], s['interval_minutes']), ('.new', 20))  # ...and keeps the choice
+
     def test_user_edited_store_left_alone(self):
         self.write(self.bundled, [OLD])
         self.write(self.user, [OLD])

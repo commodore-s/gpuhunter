@@ -139,12 +139,22 @@ class BlockDetection(unittest.TestCase):
             self.assertTrue(scrapers._looks_blocked(title), title)
         self.assertFalse(scrapers._looks_blocked('rtx 5070 ti | Newegg.com'))
 
-    def test_ad_hosts_skipped_but_not_stores(self):
-        self.assertTrue(scrapers._skipped_host('https://securepubads.g.doubleclick.net/gampad/ads'))
-        self.assertTrue(scrapers._skipped_host('https://www.googletagmanager.com/gtm.js'))
-        for url in ('https://www.bestbuy.com/gateway/graphql', 'https://www.newegg.com/p/pl',
-                    'https://notdoubleclick.net/x'):
-            self.assertFalse(scrapers._skipped_host(url), url)
+    def test_browser_blocks_images_and_ad_hosts_only(self):
+        args = scrapers.browser_args()
+        self.assertIn('--blink-settings=imagesEnabled=false', args)
+        rules = next(a for a in args if a.startswith('--host-resolver-rules='))
+        self.assertIn('MAP *.doubleclick.net ~NOTFOUND', rules)
+        for store in ('bestbuy.com', 'newegg.com', 'walmart.com', 'amazon.com', 'bhphotovideo.com',
+                      'nvidia.com', 'msi.com', 'asus.com', 'bbystatic.com', 'walmartimages.com'):
+            self.assertNotIn(f'MAP {store} ', rules)
+            self.assertNotIn(f'MAP *.{store} ', rules)
+
+    def test_min_price_drops_accessories_before_the_limit(self):
+        cards = [card('RTX 5070 Ti bracket', href='/p/1', prices=('$29.99',))] + \
+                [card('RTX 5070 Ti', href=f'/p/{i}') for i in range(2, 5)]
+        found, skipped, _ = BrowserScraper()._read_cards(
+            cards, SEARCH_URL, RESULTS_CFG, {**ITEM, 'min_price': 300, 'max_items': 3})
+        self.assertEqual((len(found), skipped), (3, 1))
 
     def test_every_extractor_is_a_function(self):
         for name, js in scrapers.EXTRACTORS.items():

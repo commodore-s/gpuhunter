@@ -19,13 +19,14 @@ import time
 
 import storage
 from alerts import Notifier, evaluate
-from common import Listing, log, name_matches
+from common import Listing, in_quiet_hours, log, name_matches, price_ok, under_target
 
 MIN_INTERVAL_MINUTES = 5  # guard against a typo like 0.5 hammering every retailer
 STORE_GAP_S = (20, 40)    # seconds between two searches at the same store
 SEARCH_GAP_S = (1, 2.5)   # between searches at different stores
 HISTORY_SNAPSHOT_HOURS = 6  # unchanged listings still get a CSV row this often
 STALE_DAYS = 7
+PROFILE_DIR_NAME = 'browser-profile'  # in the data folder: cookies + cache kept between checks
 
 
 def _pause(seconds, should_stop):
@@ -47,7 +48,26 @@ def _age_s(timestamp):
 
 def make_notifier(settings, **callbacks):
     webhook = os.environ.get('DISCORD_WEBHOOK_URL') or settings.get('discord_webhook_url')
-    return Notifier(webhook, **callbacks)
+    return Notifier(webhook, quiet=in_quiet_hours(settings, datetime.datetime.now()), **callbacks)
+
+
+def store_due(retailer_cfg, state):
+    """Stores with their own `interval_minutes` are searched only when that much
+    time has passed since their last search (a minute early is fine: checks are
+    jittered, and waiting a whole extra check for one minute would be worse)."""
+    every = float(retailer_cfg.get('interval_minutes') or 0)
+    if every <= 0:
+        return True
+    last = state.get('store_runs', {}).get(retailer_cfg['name'])
+    return _age_s(last) >= every * 60 - min(60, every * 6)
+
+
+def listing_is_stale(entry, state):
+    """Missing from the latest search of its store for its item. A store that
+    was skipped (not due, blocked) leaves its listings current."""
+    health = state.get('health', {}).get(f"{entry.get('store')} / {entry.get('item')}", {})
+    searched = health.get('last_ok') if entry.get('store') else state.get('last_pass')
+    return bool(searched and entry.get('last_seen', '') < searched)
 
 
 def interval_minutes(settings):
@@ -110,23 +130,30 @@ def _apply_latest_filters(listings, state, watchlist):
     Also drops saved listings that no longer fit their item, so the dashboard
     doesn't keep showing them."""
     items = {i.get('name'): i for i in watchlist}
-    fits = lambda item_name, name: item_name in items and name_matches(name or '', items[item_name])
-    kept = [l for l in listings if fits(l.item, l.name)]
+
+    def fits(item_name, name, price):
+        item = items.get(item_name)
+        return item is not None and name_matches(name or '', item) and price_ok(price, item)
+
+    kept = [l for l in listings if fits(l.item, l.name, l.price)]
     if len(kept) < len(listings):
-        log(f"[*] Skipped {len(listings) - len(kept)} result(s) that don't match the "
-            "item's current filters (edited during the check)")
-    stale = [k for k, v in state['listings'].items() if not fits(v.get('item'), v.get('name'))]
+        log(f"[*] Skipped {len(listings) - len(kept)} result(s) under the item's minimum price "
+            "or not matching filters edited during the check")
+    stale = [k for k, v in state['listings'].items()
+             if not fits(v.get('item'), v.get('name'), v.get('price'))]
     for k in stale:
         del state['listings'][k]
     return kept
 
 
-def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlist=None):
+def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlist=None,
+             force=False):
     """One full pass over every enabled item x store. Updates `state` in place,
     appends to the CSV, sends alerts. Returns a summary dict.
 
     latest_watchlist: optional callable returning the watchlist as saved right
-    now, read after scraping so edits made during the pass still apply."""
+    now, read after scraping so edits made during the pass still apply.
+    force: search every store, ignoring per-store intervals ("Check now")."""
     settings = config['settings']
     items = enabled(config['watchlist'])
     retailers = enabled(config['retailers'])
@@ -141,6 +168,8 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
         missing = validate_retailer(r)
         if missing:
             log(f"[-] {r.get('name')}: skipping, missing {', '.join(missing)}")
+        elif not force and not store_due(r, state):
+            log(f"[*] {r['name']}: not due (checked every {r['interval_minutes']:g} min)")
         else:
             scraped.append(r)
     # Item by item, so one store's searches are spread across the pass instead of
@@ -158,8 +187,11 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
     if jobs:
         from scrapers import BlockedOrChanged, BrowserScraper
         last_hit, blocked = {}, set()
+        # Beside state.json: the data folder in the app, wherever STATE_FILE points from the command line.
+        profile = (storage.STATE_FILE.parent / PROFILE_DIR_NAME) if settings.get('keep_browser_profile', True) else None
         with BrowserScraper(settings.get('browser', 'auto'),
-                            headless=not settings.get('show_browser_window', False)) as browser:
+                            headless=not settings.get('show_browser_window', False),
+                            profile_dir=profile) as browser:
             for n, (r, item) in enumerate(jobs):
                 if should_stop():
                     break
@@ -176,8 +208,11 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
                 if should_stop():
                     break
                 log(f"[*] {key}")
+                state.setdefault('store_runs', {})[r['name']] = storage.now_str()
                 try:
                     listings, count = browser.search(r, item)
+                    for l in listings:
+                        l.store = r['name']
                     all_listings.extend(listings)
                     _record_health(state, notifier, key, count, None, threshold,
                                    matched=len(listings), unloaded=browser.last_unloaded)
@@ -216,7 +251,10 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
     for l in all_listings:
         key = f"{l.item}|{l.url}"
         prev = state['listings'].get(key)
-        verdict = evaluate(l, prev, items_by_name[l.item], settings)
+        item = items_by_name[l.item]
+        verdict = evaluate(l, prev, item, settings)
+        if verdict and item.get('alert_stores') and l.store not in item['alert_stores']:
+            verdict = None  # tracked and shown, but this item only alerts from other stores
         if verdict:
             alerts.append((l, *verdict))
             state['alert_history'].append({
@@ -230,7 +268,7 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
             to_log.append(l)
             last_logged = now
         state['listings'][key] = {
-            'item': l.item, 'retailer': l.retailer, 'name': l.name, 'url': l.url,
+            'item': l.item, 'store': l.store, 'retailer': l.retailer, 'name': l.name, 'url': l.url,
             'price': l.price, 'in_stock': l.in_stock, 'last_seen': now, 'last_logged': last_logged,
         }
     state['last_pass'] = now
@@ -244,7 +282,9 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
         log(f"    {stock:8} {price:>10}  {l.retailer:16} {l.name[:60]}")
 
     storage.append_listings(to_log)
-    notifier.deals(alerts)
+    notifier.deals(alerts, urgent=lambda l: under_target(l, items_by_name[l.item]),
+                   mentions=lambda l: (items_by_name[l.item].get('discord_mentions', [])
+                                       if under_target(l, items_by_name[l.item]) else []))
     if notifier.unsent:
         state['outbox'] = notifier.unsent  # Discord unreachable: try again next check
         log(f"[!] {len(notifier.unsent)} Discord message(s) not delivered; will retry next check")

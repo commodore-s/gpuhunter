@@ -1,6 +1,7 @@
 import unittest
 
-from common import canonical_url, name_matches, parse_price, retailer_of
+from common import (canonical_url, in_quiet_hours, name_matches, parse_hhmm, parse_price,
+                    price_ok, retailer_of)
 
 
 class ParsePrice(unittest.TestCase):
@@ -85,6 +86,38 @@ class NameMatches(unittest.TestCase):
         item = {'query': 'RTX 5080', 'include': []}
         self.assertTrue(name_matches('PNY GeForce RTX 5080 OC', item))
         self.assertFalse(name_matches('MSI GeForce RTX 5070 Ti Gaming Trio', item))
+
+
+class QuietHours(unittest.TestCase):
+    def at(self, hhmm):
+        import datetime
+        h, m = map(int, hhmm.split(':'))
+        return datetime.datetime(2026, 1, 1, h, m)
+
+    def test_window_across_midnight(self):
+        s = {'quiet_start': '23:00', 'quiet_end': '7:00'}
+        self.assertTrue(in_quiet_hours(s, self.at('23:30')))
+        self.assertTrue(in_quiet_hours(s, self.at('06:59')))
+        self.assertFalse(in_quiet_hours(s, self.at('07:00')))
+        self.assertFalse(in_quiet_hours(s, self.at('12:00')))
+
+    def test_daytime_window_and_off(self):
+        self.assertTrue(in_quiet_hours({'quiet_start': '09:00', 'quiet_end': '17:00'}, self.at('12:00')))
+        self.assertFalse(in_quiet_hours({}, self.at('03:00')))
+        self.assertFalse(in_quiet_hours({'quiet_start': 'nope', 'quiet_end': '7:00'}, self.at('03:00')))
+
+    def test_parse(self):
+        self.assertEqual(parse_hhmm('7:5'), '07:05')
+        self.assertEqual(parse_hhmm(''), '')
+        with self.assertRaises(ValueError):
+            parse_hhmm('25:00')
+
+
+class PriceLimits(unittest.TestCase):
+    def test_min_price(self):
+        self.assertFalse(price_ok(29.99, {'min_price': 300}))
+        self.assertTrue(price_ok(None, {'min_price': 300}))  # unknown price isn't judged
+        self.assertTrue(price_ok(29.99, {}))
 
 
 if __name__ == '__main__':

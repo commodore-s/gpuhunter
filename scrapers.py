@@ -11,14 +11,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, urljoin
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
 from common import (JUNK_NAME_RE, Listing, as_list, canonical_url, clean_text, log,
-                    name_matches, parse_price, retailer_of)
+                    name_matches, parse_price, price_ok, retailer_of)
 
 BROWSER_CHOICES = ['auto', 'edge', 'chrome']
 DEFAULT_MAX_ITEMS = 10  # matching products kept per store, unless the item says otherwise
@@ -49,9 +49,6 @@ BLOCK_TITLES = ('access denied', 'just a moment', 'robot or human', 'are you a r
 # A bot-check page that clears itself (e.g. a Cloudflare "Just a moment...") gets
 # this long to turn into the real page before we give up on it.
 BLOCK_GRACE_S = 8
-# Not downloaded: prices and stock never depend on them, and they're most of a
-# results page's weight. A store can opt out with "load_images": true.
-SKIPPED_RESOURCES = frozenset({'image', 'media', 'font'})
 # Ad and tracking networks, blocked like an ad blocker would: on Best Buy alone
 # they're ~2 MB of scripts per page load and a lot of CPU, and none of them have
 # anything to do with prices or stock.
@@ -63,9 +60,24 @@ SKIPPED_HOSTS = ('doubleclick.net', 'googlesyndication.com', 'googletagmanager.c
                  'amazon-adsystem.com', 'adnxs.com', 'taboola.com', 'pinterest.com', 'tiktok.com')
 
 
-def _skipped_host(url):
-    host = urlparse(url).hostname or ''
-    return any(host == h or host.endswith('.' + h) for h in SKIPPED_HOSTS)
+PROFILE_CACHE_MB = 50    # download-cache cap for the saved browser profile (~35 MB used by 8 stores)
+VERSION_FILE = 'gpuhunter-browser-version.txt'
+CONTEXT_OPTIONS = {'viewport': {'width': 1920, 'height': 1080}, 'locale': 'en-US'}
+
+
+def browser_args():
+    """Chromium switches. Blocking is done here rather than by intercepting
+    requests, because Playwright turns the HTTP cache off when it intercepts.
+    Images aren't loaded (prices and stock never depend on them, and they're most
+    of a page's weight); ad/tracker hosts resolve to nothing."""
+    rules = ', '.join(f'MAP {h} ~NOTFOUND, MAP *.{h} ~NOTFOUND' for h in SKIPPED_HOSTS)
+    return ['--blink-settings=imagesEnabled=false', f'--host-resolver-rules={rules}']
+
+
+def _user_agent(major):
+    # The real one says "HeadlessChrome", which every bot check looks for.
+    return ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36")
 
 
 def _looks_blocked(title):
@@ -308,11 +320,15 @@ def item_url(item, retailer_cfg):
 
 
 class BrowserScraper:
-    def __init__(self, browser='auto', headless=True):
+    """profile_dir: keep cookies and cache there between checks, like a normal
+    browser (fewer bot checks, faster loads). None = a fresh browser each time."""
+
+    def __init__(self, browser='auto', headless=True, profile_dir=None):
         self.browser_pref = browser
         self.headless = headless
+        self.profile_dir = Path(profile_dir) if profile_dir else None
         self.last_unloaded = 0
-        self._load_images = False
+        self.browser = self.context = None
 
     def __enter__(self):
         opts = launch_options(self.browser_pref)
@@ -323,43 +339,60 @@ class BrowserScraper:
             if not install_chromium() or not chromium_installed():
                 raise BrowserNotFound("Couldn't download Chromium - check the internet connection.")
             self._pw = sync_playwright().start()
+        # channel='chromium' = the full browser in new headless mode, not the
+        # stripped headless shell that bot protection spots straight away.
+        opts = {**opts, 'headless': self.headless, 'args': browser_args()}
         try:
-            # channel='chromium' = the full browser in new headless mode, not the
-            # stripped headless shell that bot protection spots straight away.
-            self.browser = self._pw.chromium.launch(headless=self.headless, **opts)
-            major = self.browser.version.split('.')[0]
-            self.context = self.browser.new_context(
-                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"),
-                viewport={'width': 1920, 'height': 1080},
-                locale='en-US',
-            )
-            self.context.route('**/*', self._route)
-            self.page = self.context.new_page()
+            if self.profile_dir:
+                try:
+                    self.context = self._open_profile(opts)
+                except PlaywrightError as e:
+                    # Usually: another copy of the app is using the profile right now.
+                    log(f"[?] Couldn't open the saved browser profile ({str(e).splitlines()[0][:120]}); "
+                        "using a fresh browser for this check")
+            if self.context is None:
+                self.browser = self._pw.chromium.launch(**opts)
+                self.context = self.browser.new_context(
+                    user_agent=_user_agent(self.browser.version.split('.')[0]), **CONTEXT_OPTIONS)
+            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         except PlaywrightError as e:
             self._pw.stop()
             raise BrowserNotFound(f"Couldn't start the browser ({self.browser_pref}): "
                                   f"{str(e).splitlines()[0]}") from e
         return self
 
+    def _open_profile(self, opts):
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        # The user agent has to be set at launch, before the version can be asked;
+        # it's remembered from the last run (a throwaway launch the first time).
+        version_file = self.profile_dir / VERSION_FILE
+        major = version_file.read_text().strip() if version_file.exists() else ''
+        if not major.isdigit():
+            probe = self._pw.chromium.launch(**{**opts, 'headless': True})
+            major = probe.version.split('.')[0]
+            probe.close()
+            version_file.write_text(major)
+        context = self._pw.chromium.launch_persistent_context(
+            str(self.profile_dir), user_agent=_user_agent(major), **CONTEXT_OPTIONS,
+            **{**opts, 'args': opts['args'] + [f'--disk-cache-size={PROFILE_CACHE_MB * 1024 * 1024}']})
+        try:  # browser updated since? Note the new version for next time.
+            page = context.pages[0] if context.pages else context.new_page()
+            product = context.new_cdp_session(page).send('Browser.getVersion')['product']
+            actual = product.split('/')[-1].split('.')[0]
+            if actual.isdigit() and actual != major:
+                version_file.write_text(actual)
+        except Exception:
+            pass
+        return context
+
     def __exit__(self, *exc):
         try:
             self.context.close()
-            self.browser.close()
+            if self.browser:
+                self.browser.close()
         except Exception:
             pass
         self._pw.stop()
-
-    def _route(self, route):
-        try:
-            request = route.request
-            if ((not self._load_images and request.resource_type in SKIPPED_RESOURCES)
-                    or _skipped_host(request.url)):
-                route.abort()
-            else:
-                route.continue_()
-        except PlaywrightError:
-            pass  # page navigated away / closed meanwhile
 
     def recover(self):
         """Fresh tab after an unexpected error (crashed or closed page), so one bad
@@ -378,7 +411,6 @@ class BrowserScraper:
         """
         url = item_url(item, retailer_cfg)
         self.last_unloaded = 0
-        self._load_images = bool(retailer_cfg.get('load_images'))
         if retailer_cfg.get('result_price_selector'):
             return self._search_results_only(url, retailer_cfg, item)
 
@@ -539,6 +571,9 @@ class BrowserScraper:
                 skipped += 1
                 continue
 
+            if 'prices' in card and not price_ok(_first_price(card['prices'])[1], item):
+                skipped += 1  # under the item's minimum price: an accessory, not the product
+                continue
             if 'in_stock' in card:
                 # Structured page data: the store's own stock flag, nothing to guess.
                 raw, price = _first_price(card.get('prices', []))

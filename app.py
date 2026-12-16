@@ -10,6 +10,7 @@ import ctypes
 import json
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -24,8 +25,9 @@ import monitor
 import scrapers
 import storage
 from alerts import Notifier
-from common import Listing, add_log_sink
-from widgets import Table, fmt_price, labeled, set_icon, split_list
+from common import Listing, add_log_sink, parse_hhmm
+from tray import TrayIcon
+from widgets import ICON_FILE, Table, fmt_price, labeled, set_icon, split_list
 from worker import LogFile, Worker
 
 APP_NAME = 'GPU Hunter'
@@ -96,6 +98,12 @@ class App(ctk.CTk):
 
         self.worker = Worker(self.events)
         self.worker.start(auto_start=s.get('auto_start', True))
+        self.tray = None
+        self._told_about_tray = False
+        if TrayIcon.supported() and ICON_FILE.exists():
+            self.tray = TrayIcon(ICON_FILE, APP_NAME, self._tray_menu)
+            if not self.tray.start():
+                self.tray = None
         self.protocol('WM_DELETE_WINDOW', self.on_close)
         self.after(150, self._poll_events)
         self.after(1000, self._tick)
@@ -166,22 +174,24 @@ class App(ctk.CTk):
         if self.dash_item.get() not in ['All items'] + names:
             self.dash_item.set('All items')
         chosen = self.dash_item.get()
-        last_pass = self.app_state.get('last_pass')
         listings = [l for l in self.app_state['listings'].values() if 'url' in l]
         listings = [l for l in listings if chosen == 'All items' or l['item'] == chosen]
         if self.dash_instock.get():
             listings = [l for l in listings if l['in_stock']]
-        if self.dash_hide_stale.get() and last_pass:
-            listings = [l for l in listings if l['last_seen'] >= last_pass]
+        # Missing from its store's latest search (a store skipped this check, being
+        # not due or blocked, keeps its listings current).
+        stale_ids = {id(l) for l in listings if monitor.listing_is_stale(l, self.app_state)}
+        if self.dash_hide_stale.get():
+            listings = [l for l in listings if id(l) not in stale_ids]
 
         best = {}
         for l in listings:
-            if l['in_stock'] and l.get('price') is not None and (not last_pass or l['last_seen'] >= last_pass):
+            if l['in_stock'] and l.get('price') is not None and id(l) not in stale_ids:
                 if l['item'] not in best or l['price'] < best[l['item']]['price']:
                     best[l['item']] = l
         rows = []
         for l in sorted(listings, key=lambda x: (x['item'], not x['in_stock'], x.get('price') or 1e12)):
-            stale = bool(last_pass and l['last_seen'] < last_pass)
+            stale = id(l) in stale_ids
             tag = 'stale' if stale else ('best' if best.get(l['item']) is l else
                                          'instock' if l['in_stock'] else 'out')
             rows.append(((l['item'], l['retailer'], l['name'], fmt_price(l.get('price')),
@@ -223,18 +233,25 @@ class App(ctk.CTk):
                                   'Comma-separated; e.g. laptop, desktop, cable')
         self.wl_max_price = labeled(form, 'Target price ($)', 5, ctk.CTkEntry(form),
                                     'Alert when in stock at or below. Blank = no target')
-        self.wl_max_items = labeled(form, 'Results per store', 6, ctk.CTkEntry(form), 'Default 10')
-        ctk.CTkLabel(form, text='Stores', anchor='w').grid(row=7, column=0, sticky='nw', pady=5)
+        self.wl_min_price = labeled(form, 'Minimum price ($)', 6, ctk.CTkEntry(form),
+                                    'Ignore anything cheaper (accessories, scams). Blank = none')
+        self.wl_max_items = labeled(form, 'Results per store', 7, ctk.CTkEntry(form), 'Default 10')
+        ctk.CTkLabel(form, text='Stores', anchor='w').grid(row=8, column=0, sticky='nw', pady=5)
         self.wl_stores_frame = ctk.CTkFrame(form, fg_color='transparent')
-        self.wl_stores_frame.grid(row=7, column=1, columnspan=2, sticky='w', pady=5)
+        self.wl_stores_frame.grid(row=8, column=1, columnspan=2, sticky='w', pady=5)
         self.wl_store_vars = {}
-        ctk.CTkLabel(form, text='Store pages', anchor='w').grid(row=8, column=0, sticky='nw', pady=5)
+        self.wl_alert_stores = labeled(form, 'Alert only from', 9, ctk.CTkEntry(form),
+                                       'Store names, comma-separated. Blank = any store')
+        self.wl_mentions = labeled(form, 'Discord mentions', 10, ctk.CTkEntry(form),
+                                   'Pinged for under-target alerts. Comma-separated user IDs,\n'
+                                   'role:ID, everyone or here (names alone can\'t ping)')
+        ctk.CTkLabel(form, text='Store pages', anchor='w').grid(row=11, column=0, sticky='nw', pady=5)
         self.wl_urls = ctk.CTkTextbox(form, height=80)
-        self.wl_urls.grid(row=8, column=1, sticky='ew', pady=5)
+        self.wl_urls.grid(row=11, column=1, sticky='ew', pady=5)
         ctk.CTkLabel(form, text='One per line: store = URL\nFor stores without a\nworking search (e.g. msi)',
                      anchor='w', justify='left', text_color='gray60',
-                     font=ctk.CTkFont(size=11)).grid(row=8, column=2, sticky='nw', padx=10)
-        ctk.CTkButton(form, text='Save item', command=self._wl_save).grid(row=9, column=1, sticky='w', pady=12)
+                     font=ctk.CTkFont(size=11)).grid(row=11, column=2, sticky='nw', padx=10)
+        ctk.CTkButton(form, text='Save item', command=self._wl_save).grid(row=12, column=1, sticky='w', pady=12)
 
     def _wl_build_store_checks(self):
         for w in self.wl_store_vars.values():
@@ -286,6 +303,9 @@ class App(ctk.CTk):
         self._wl_set_entry(self.wl_exclude, ', '.join(it.get('exclude', [])))
         self._wl_set_entry(self.wl_max_price, it.get('max_price'))
         self._wl_set_entry(self.wl_max_items, it.get('max_items'))
+        self._wl_set_entry(self.wl_min_price, it.get('min_price'))
+        self._wl_set_entry(self.wl_alert_stores, ', '.join(it.get('alert_stores', [])))
+        self._wl_set_entry(self.wl_mentions, ', '.join(it.get('discord_mentions', [])))
         only = it.get('retailers')
         self.wl_all_stores.set(not only)
         for name, (var, _) in self.wl_store_vars.items():
@@ -298,8 +318,8 @@ class App(ctk.CTk):
         self.selected_item = None
         self.wl_table.tree.selection_remove(self.wl_table.tree.selection())
         self.wl_enabled.set(True)
-        for e in (self.wl_name, self.wl_query, self.wl_include, self.wl_exclude,
-                  self.wl_max_price, self.wl_max_items):
+        for e in (self.wl_name, self.wl_query, self.wl_include, self.wl_exclude, self.wl_max_price,
+                  self.wl_min_price, self.wl_max_items, self.wl_alert_stores, self.wl_mentions):
             e.delete(0, 'end')
         self.wl_all_stores.set(True)
         self._wl_toggle_all()
@@ -319,14 +339,24 @@ class App(ctk.CTk):
                     urls[k.strip()] = v.strip()
         if not query and not urls:
             return messagebox.showwarning(APP_NAME, 'Enter what to search for.')
+        def money(entry):
+            text = entry.get().replace('$', '').replace(',', '').strip()
+            return float(text) if text else None
         try:
-            max_price = float(self.wl_max_price.get().replace('$', '').replace(',', '')) \
-                if self.wl_max_price.get().strip() else None
+            max_price, min_price = money(self.wl_max_price), money(self.wl_min_price)
             max_items = int(self.wl_max_items.get()) if self.wl_max_items.get().strip() else None
         except ValueError:
-            return messagebox.showwarning(APP_NAME, 'Target price and results per store must be numbers.')
+            return messagebox.showwarning(APP_NAME, 'Prices and results per store must be numbers.')
+        if min_price and max_price is not None and min_price > max_price:
+            return messagebox.showwarning(APP_NAME, 'The minimum price is above the target price.')
 
         cfg = storage.load_config()
+        store_names = [r['name'] for r in cfg['retailers']]
+        alert_stores = split_list(self.wl_alert_stores.get())
+        unknown = [s for s in alert_stores if s not in store_names]
+        if unknown:
+            return messagebox.showwarning(APP_NAME, f"Unknown store: {', '.join(unknown)}.\n"
+                                                    f"Store names: {', '.join(store_names)}")
         wl = cfg['watchlist']
         if any(i.get('name') == name for n, i in enumerate(wl) if n != self.selected_item):
             return messagebox.showwarning(APP_NAME, f'An item called "{name}" already exists.')
@@ -334,7 +364,9 @@ class App(ctk.CTk):
         item.update(enabled=self.wl_enabled.get(), name=name, query=query,
                     include=split_list(self.wl_include.get()),
                     exclude=split_list(self.wl_exclude.get()), max_price=max_price)
-        for key, value in (('max_items', max_items), ('urls', urls or None)):
+        for key, value in (('max_items', max_items), ('urls', urls or None), ('min_price', min_price or None),
+                           ('alert_stores', alert_stores or None),
+                           ('discord_mentions', split_list(self.wl_mentions.get()) or None)):
             if value is None:
                 item.pop(key, None)
             else:
@@ -364,12 +396,14 @@ class App(ctk.CTk):
 
     # ----------------------------------------------------------------- stores
     def _build_stores(self, tab):
-        self.st_table = Table(tab, ['On', 'Store', 'Status', 'Matched', 'Last checked', 'Notes'],
-                              [40, 110, 260, 70, 150, 420], on_open=lambda i: self._st_edit(i), height=14)
+        self.st_table = Table(tab, ['On', 'Store', 'Every', 'Status', 'Matched', 'Last checked', 'Notes'],
+                              [40, 110, 80, 260, 70, 150, 380], on_open=lambda i: self._st_edit(i), height=14)
         self.st_table.pack(fill='both', expand=True)
         btns = ctk.CTkFrame(tab, fg_color='transparent')
         btns.pack(fill='x', pady=(8, 0))
         ctk.CTkButton(btns, text='Turn on / off', width=120, command=self._st_toggle).pack(side='left')
+        ctk.CTkButton(btns, text='Check interval…', width=120,
+                      command=self._st_interval).pack(side='left', padx=(8, 0))
         ctk.CTkButton(btns, text='Edit settings…', width=120,
                       command=lambda: self._st_edit(self.st_table.selected())).pack(side='left', padx=8)
         ctk.CTkButton(btns, text='+ Add store…', width=120, command=lambda: self._st_edit(None)).pack(side='left')
@@ -406,8 +440,37 @@ class App(ctk.CTk):
             last = max((v.get('last_checked', '') for v in entries.values()), default='')
             count = sum(v.get('last_matched', 0) or 0 for v in entries.values()) if entries else ''
             note = r.get('_status', '')
-            rows.append((('✓' if on else '', r['name'], status, count, last, note), (tag,) if tag else (), i))
+            every = f"{r['interval_minutes']:g} min" if r.get('interval_minutes') else 'each check'
+            rows.append((('✓' if on else '', r['name'], every, status, count, last, note),
+                         (tag,) if tag else (), i))
         self.st_table.set_rows(rows)
+
+    def _st_interval(self):
+        idx = self.st_table.selected()
+        if idx is None:
+            return messagebox.showinfo(APP_NAME, 'Select a store first.')
+        cfg = storage.load_config()
+        r = cfg['retailers'][idx]
+        dialog = ctk.CTkInputDialog(
+            title='Check interval',
+            text=f"Search {r['name']} at most every how many minutes?\n"
+                 f"Blank = on every check. Useful for stores that block frequent visits.")
+        set_icon(dialog)
+        answer = dialog.get_input()
+        if answer is None:
+            return
+        try:
+            minutes = float(answer) if answer.strip() else 0
+            if minutes < 0:
+                raise ValueError
+        except ValueError:
+            return messagebox.showwarning(APP_NAME, 'Enter a number of minutes, or leave it blank.')
+        if minutes:
+            r['interval_minutes'] = minutes
+        else:
+            r.pop('interval_minutes', None)
+        self._save_config(cfg, f"{r['name']}: checked " +
+                          (f"every {minutes:g} minutes." if minutes else "on every check."))
 
     def _st_toggle(self):
         idx = self.st_table.selected()
@@ -555,9 +618,28 @@ class App(ctk.CTk):
                                              variable=self.set_popups))
         self.set_theme = labeled(form, 'Theme', 8, ctk.CTkOptionMenu(form, values=['dark', 'light', 'system'],
                                                                     width=120))
-        ctk.CTkButton(form, text='Save settings', command=self._save_settings).grid(row=9, column=1, sticky='w', pady=14)
+        self.set_tray = tk.BooleanVar()
+        labeled(form, '', 9, ctk.CTkCheckBox(form, text='Closing the window keeps it running in the tray',
+                                             variable=self.set_tray),
+                'Quit from the tray icon (bottom-right of the taskbar)')
+        quiet = ctk.CTkFrame(form, fg_color='transparent')
+        self.set_quiet_start = ctk.CTkEntry(quiet, width=70, placeholder_text='23:00')
+        self.set_quiet_start.pack(side='left')
+        ctk.CTkLabel(quiet, text='to').pack(side='left', padx=8)
+        self.set_quiet_end = ctk.CTkEntry(quiet, width=70, placeholder_text='07:00')
+        self.set_quiet_end.pack(side='left')
+        labeled(form, 'Quiet hours', 10, quiet,
+                'Discord only gets alerts under your target price then. Blank = off')
+        profile = ctk.CTkFrame(form, fg_color='transparent')
+        self.set_profile = tk.BooleanVar()
+        ctk.CTkCheckBox(profile, text='Keep browser cookies and cache between checks',
+                        variable=self.set_profile).pack(side='left')
+        ctk.CTkButton(profile, text='Clear browser data', width=140, fg_color='gray30',
+                      command=self._clear_browser_profile).pack(side='left', padx=12)
+        labeled(form, '', 11, profile, 'Faster, and like a normal browser. Clear it if a store keeps blocking')
+        ctk.CTkButton(form, text='Save settings', command=self._save_settings).grid(row=12, column=1, sticky='w', pady=14)
         ctk.CTkLabel(form, text=f'Data folder: {self.data_dir}', text_color='gray60',
-                     anchor='w').grid(row=10, column=0, columnspan=3, sticky='w', pady=(10, 0))
+                     anchor='w').grid(row=13, column=0, columnspan=3, sticky='w', pady=(10, 0))
 
     def refresh_settings(self):
         s = self.config_data['settings']
@@ -571,6 +653,10 @@ class App(ctk.CTk):
         self.set_autostart.set(s.get('auto_start', True))
         self.set_popups.set(s.get('desktop_popups', True))
         self.set_theme.set(s.get('theme', 'dark'))
+        self.set_tray.set(s.get('close_to_tray', True))
+        self.set_profile.set(s.get('keep_browser_profile', True))
+        self._wl_set_entry(self.set_quiet_start, s.get('quiet_start', ''))
+        self._wl_set_entry(self.set_quiet_end, s.get('quiet_end', ''))
 
     def _save_settings(self):
         try:
@@ -579,6 +665,13 @@ class App(ctk.CTk):
             health = int(self.set_health.get())
         except ValueError:
             return messagebox.showwarning(APP_NAME, 'Interval, price drop and warning count must be numbers.')
+        try:
+            quiet_start = parse_hhmm(self.set_quiet_start.get())
+            quiet_end = parse_hhmm(self.set_quiet_end.get())
+        except ValueError:
+            return messagebox.showwarning(APP_NAME, 'Quiet hours are times like 23:00 and 07:00 (or both blank).')
+        if bool(quiet_start) != bool(quiet_end):
+            return messagebox.showwarning(APP_NAME, 'Quiet hours need both a start and an end time.')
         if interval < monitor.MIN_INTERVAL_MINUTES:
             return messagebox.showwarning(APP_NAME, f'Check every {monitor.MIN_INTERVAL_MINUTES} minutes or more.')
         browser = self.set_browser.get().strip() or 'auto'
@@ -592,12 +685,25 @@ class App(ctk.CTk):
         s.update(check_interval_minutes=interval, alert_drop_percent=drop, health_alert_after=health,
                  discord_webhook_url=self.set_webhook.get().strip(), browser=browser,
                  show_browser_window=self.set_show_browser.get(), auto_start=self.set_autostart.get(),
-                 desktop_popups=self.set_popups.get(), theme=self.set_theme.get())
+                 desktop_popups=self.set_popups.get(), theme=self.set_theme.get(),
+                 close_to_tray=self.set_tray.get(), keep_browser_profile=self.set_profile.get(),
+                 quiet_start=quiet_start, quiet_end=quiet_end)
         self._save_config(cfg, 'Settings saved.')
         self.worker.reschedule(s)
         if theme_changed:
             ctk.set_appearance_mode(self.set_theme.get())
             self._style_tables()
+
+    def _clear_browser_profile(self):
+        if self.worker.running:
+            return messagebox.showinfo(APP_NAME, 'Wait for the current check to finish.')
+        path = Path(self.data_dir) / monitor.PROFILE_DIR_NAME
+        if not path.exists():
+            return messagebox.showinfo(APP_NAME, 'There is no saved browser data yet.')
+        if messagebox.askyesno(APP_NAME, 'Delete the saved browser cookies and cache? The next check '
+                                         'starts like a brand-new browser.'):
+            shutil.rmtree(path, ignore_errors=True)
+            self.append_log('[*] Browser data cleared.')
 
     def _test_webhook(self):
         url = self.set_webhook.get().strip()
@@ -666,6 +772,8 @@ class App(ctk.CTk):
                         self.toast('Store problem' if data.startswith('⚠') else 'Notice', data)
                 elif kind == 'error':
                     self.append_log(f'[!] {data}')
+                elif kind == 'tray':
+                    self._tray_action(data)
                 elif kind == 'webhook_test':
                     (messagebox.showinfo if data else messagebox.showerror)(
                         APP_NAME, 'Test alert sent - check your Discord channel.' if data else
@@ -694,6 +802,8 @@ class App(ctk.CTk):
                 self.btn_stop.configure(state='normal' if w.running else 'disabled',
                                         fg_color='#b91c1c' if w.running else 'gray30')
             self.status.configure(text=text)
+            if self.tray:
+                self.tray.set_tooltip(f'{APP_NAME} - {text}')
             self._last_view = view
         if reschedule:
             self.after(1000, self._tick)
@@ -749,13 +859,50 @@ class App(ctk.CTk):
             widget.bind('<Button-1>', click)
         t.after(10000, lambda: t.winfo_exists() and t.destroy())
 
+    # ----------------------------------------------------------------- tray / closing
+    def _tray_menu(self):
+        """Runs on the tray thread: entries only queue an event for the Tk thread."""
+        send = lambda action: (lambda: self.events.put(('tray', action)))
+        return [('Open GPU Hunter', send('open')), ('Check now', send('check')),
+                ('Resume checks' if self.worker.paused else 'Pause checks', send('pause')),
+                None, ('Quit', send('quit'))]
+
+    def _tray_action(self, action):
+        if action == 'open':
+            self.show_window()
+        elif action == 'check':
+            self.check_now()
+        elif action == 'pause':
+            self.toggle_pause()
+        elif action == 'quit':
+            self.quit_app(ask=self.worker.running)
+
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
     def on_close(self):
-        msg = ('A check is running. Quit anyway?' if self.worker.running
-               else 'Quit GPU Hunter? Price checks stop while it is closed.')
-        if not messagebox.askyesno(APP_NAME, msg):
+        if self.tray and self.config_data['settings'].get('close_to_tray', True):
+            self.withdraw()
+            if not self._told_about_tray:
+                self._told_about_tray = True
+                self.toast(f'{APP_NAME} is still running',
+                           'Checks continue in the background. Use the tray icon to open it or quit.')
             return
+        self.quit_app(ask=True)
+
+    def quit_app(self, ask=True):
+        if ask:
+            self.show_window()
+            msg = ('A check is running. Quit anyway?' if self.worker.running
+                   else 'Quit GPU Hunter? Price checks stop while it is closed.')
+            if not messagebox.askyesno(APP_NAME, msg):
+                return
         self.worker.shutdown()
         self.worker.thread.join(timeout=3)
+        if self.tray:
+            self.tray.stop()
         # A pass still running is abandoned: the worker thread is a daemon, and
         # Playwright's driver takes its browser down when this process exits.
         self.destroy()

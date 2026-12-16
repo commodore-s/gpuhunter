@@ -36,6 +36,7 @@ class Listing:
     price: Optional[float]
     raw_price: str
     in_stock: bool
+    store: str = ''      # store (retailer config) name, e.g. "bestbuy"
 
 
 # Dollars, then optional cents written as ".99", " .99" (split elements) or " 99"
@@ -104,6 +105,43 @@ def name_matches(name, item):
     if any(_term_regex(t).search(name) for t in item.get('exclude', [])):
         return False
     return True
+
+
+def price_ok(price, item):
+    """False for listings priced under the item's min_price (accessories, scams)."""
+    floor = item.get('min_price')
+    return price is None or not floor or price >= floor
+
+
+def under_target(listing, item):
+    """In stock at or below the item's target price: the alerts that matter most."""
+    target = item.get('max_price')
+    return bool(listing.in_stock and target is not None and listing.price is not None
+                and listing.price <= target)
+
+
+def _minutes(hhmm):
+    h, m = (hhmm or '').strip().split(':')
+    h, m = int(h), int(m)
+    if not (0 <= h < 24 and 0 <= m < 60):
+        raise ValueError(hhmm)
+    return h * 60 + m
+
+
+def parse_hhmm(text):
+    """'7:30' -> '07:30'; '' -> ''. Raises ValueError for anything else."""
+    return '' if not (text or '').strip() else '%02d:%02d' % divmod(_minutes(text), 60)
+
+
+def in_quiet_hours(settings, now):
+    """Is `now` (a datetime) inside settings quiet_start..quiet_end? The window
+    may cross midnight (23:00-07:00). Unset or invalid = never quiet."""
+    try:
+        start, end = _minutes(settings.get('quiet_start')), _minutes(settings.get('quiet_end'))
+    except (ValueError, AttributeError):
+        return False
+    t = now.hour * 60 + now.minute
+    return start <= t < end if start <= end else (t >= start or t < end)
 
 
 def as_list(value):

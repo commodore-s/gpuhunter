@@ -22,7 +22,7 @@ class FakeScraper:
     calls = []
     recovered = 0
 
-    def __init__(self, browser='auto', headless=True):
+    def __init__(self, browser='auto', headless=True, profile_dir=None):
         self.last_unloaded = 0
 
     def __enter__(self):
@@ -143,6 +143,49 @@ class RunOnce(unittest.TestCase):
         self.assertEqual(summary['alerts'], [])
         self.assertEqual(summary['listings'], [])
         self.assertEqual(state['listings'], {})  # stale dashboard entry removed too
+
+    def test_store_interval(self):
+        slow = {**STORE, 'name': 'slow', 'interval_minutes': 20}
+        self.run_pass({'shop': [], 'slow': []}, stores=(STORE, slow))
+        self.assertEqual([c[0] for c in FakeScraper.calls], ['shop', 'slow'])
+        self.run_pass({'shop': [], 'slow': []}, stores=(STORE, slow))
+        self.assertEqual([c[0] for c in FakeScraper.calls], ['shop'])  # slow isn't due yet
+        state = storage.load_state()
+        state['store_runs']['slow'] = '2020-01-01 00:00:00'
+        storage.save_state(state)
+        self.run_pass({'shop': [], 'slow': []}, stores=(STORE, slow))
+        self.assertIn('slow', [c[0] for c in FakeScraper.calls])
+
+    def test_check_now_ignores_store_interval(self):
+        slow = {**STORE, 'name': 'slow', 'interval_minutes': 20}
+        self.run_pass({'slow': []}, stores=(slow,))
+        FakeScraper.calls = []
+        config = {'settings': {}, 'retailers': [slow], 'watchlist': [ITEM]}
+        monitor.run_once(config, storage.load_state(), self.notifier, force=True)
+        self.assertEqual(len(FakeScraper.calls), 1)
+
+    def test_alert_only_from_chosen_stores(self):
+        other = {**STORE, 'name': 'other'}
+        item = {**ITEM, 'max_price': 1000, 'alert_stores': ['other']}
+        summary, state = self.run_pass({'shop': [gpu(999, True)],
+                                        'other': [gpu(998, True, url='https://other.test/p/1')]},
+                                       stores=(STORE, other), items=(item,))
+        self.assertEqual([a[0].url for a in summary['alerts']], ['https://other.test/p/1'])
+        self.assertEqual(len(state['listings']), 2)  # both still tracked
+
+    def test_min_price_drops_listing(self):
+        summary, state = self.run_pass({'shop': [gpu(25, True)]}, items=({**ITEM, 'min_price': 300},))
+        self.assertEqual((summary['listings'], state['listings']), ([], {}))
+
+    def test_stale_is_per_store_search(self):
+        _, state = self.run_pass({'shop': [gpu(999, True)]})
+        entry = state['listings']['GPU|https://shop.test/p/1']
+        self.assertEqual(entry['store'], 'shop')
+        self.assertFalse(monitor.listing_is_stale(entry, state))
+        state['last_pass'] = '2999-01-01 00:00:00'  # a later pass that skipped this store
+        self.assertFalse(monitor.listing_is_stale(entry, state))
+        state['health']['shop / GPU']['last_ok'] = '2999-01-01 00:00:00'  # searched, not found
+        self.assertTrue(monitor.listing_is_stale(entry, state))
 
     def test_restock_alerts_once(self):
         self.run_pass({'shop': [gpu(999, False)]})

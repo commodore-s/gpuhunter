@@ -86,8 +86,9 @@ def save_config(cfg):
     _write_json(CONFIG_FILE, cfg)
 
 
-# Keys that are the user's choice, not part of a store's definition.
-_USER_STORE_KEYS = ('enabled', '_base')
+# Keys that are the user's choice, not part of a store's definition: kept when a
+# store's definition is updated, and changing them doesn't count as editing it.
+_USER_STORE_KEYS = ('enabled', 'interval_minutes', '_base')
 
 
 def _store_fingerprint(store):
@@ -122,8 +123,9 @@ def sync_store_defaults():
             continue  # the user's own edits win
         if _store_fingerprint(current) != new_fp:
             updated = {**store, '_base': new_fp}
-            if 'enabled' in current:
-                updated['enabled'] = current['enabled']
+            for key in _USER_STORE_KEYS:
+                if key != '_base' and key in current:
+                    updated[key] = current[key]
             cfg['retailers'][i] = updated
             changed.append(store['name'])
         elif base != new_fp:

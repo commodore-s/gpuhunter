@@ -98,12 +98,13 @@ class Worker:
         while not self._quit.is_set():
             due = (not self.paused and self.next_run_at is not None and time.time() >= self.next_run_at)
             if self._force or due:
-                self._force = False
-                self._run_pass()
+                forced, self._force = self._force, False
+                self._run_pass(force=forced)
             self._wake.wait(timeout=1.0)
             self._wake.clear()
 
-    def _run_pass(self):
+    def _run_pass(self, force=False):
+        """force: "Check now" - every store, ignoring per-store intervals."""
         self.running = True
         self._abort = False
         self.events.put(('pass_started', None))
@@ -118,7 +119,8 @@ class Worker:
                 on_notice=lambda m: self.events.put(('notice', m)))
             summary = monitor.run_once(config, state, notifier,
                                        should_stop=lambda: self._abort or self._quit.is_set(),
-                                       latest_watchlist=lambda: storage.load_config()['watchlist'])
+                                       latest_watchlist=lambda: storage.load_config()['watchlist'],
+                                       force=force)
             self.events.put(('pass_done', {'state': state, 'count': len(summary['listings']),
                                            'alerts': len(summary['alerts']),
                                            'stopped': summary['stopped']}))

@@ -112,6 +112,43 @@ class Discord(unittest.TestCase):
         self.assertIn('HTTP 404', logged.call_args[0][0])
         self.assertEqual(n.unsent, [])  # a dead webhook isn't worth retrying
 
+    def capture(self):
+        sent = []
+
+        def fake_urlopen(req, timeout):
+            sent.append(json.loads(req.data))
+            return FakeResponse(b'')
+        return sent, mock.patch('urllib.request.urlopen', fake_urlopen)
+
+    def test_mentions_ping_in_their_own_message(self):
+        sent, patch = self.capture()
+        urgent, normal = listing(900), listing(1200)
+        with patch:
+            Notifier('https://discord.test/hook').deals(
+                [(urgent, 'under_max', 'x'), (normal, 'drop', 'y')],
+                mentions=lambda l: ['123456789012345678', 'role:876543210987654321', 'here']
+                if l is urgent else [])
+        pinged = next(p for p in sent if 'content' in p)
+        self.assertEqual(pinged['content'], '<@123456789012345678> <@&876543210987654321> @here')
+        self.assertEqual(pinged['allowed_mentions'], {'parse': ['everyone'], 'users': ['123456789012345678'],
+                                                      'roles': ['876543210987654321']})
+        self.assertEqual(len(pinged['embeds']), 1)
+        self.assertEqual(len(sent), 2)
+
+    def test_plain_names_shown_but_cannot_ping(self):
+        tokens, allowed = alerts.parse_mentions(['wade', '@Bob'])
+        self.assertEqual(tokens, ['@wade', '@Bob'])
+        self.assertEqual(allowed, {'parse': [], 'users': [], 'roles': []})
+
+    def test_quiet_hours_send_only_urgent(self):
+        sent, patch = self.capture()
+        urgent, normal = listing(900), listing(1200)
+        n = Notifier('https://discord.test/hook', quiet=True)
+        with patch, mock.patch.object(alerts, 'log'):
+            n.deals([(urgent, 'under_max', 'x'), (normal, 'drop', 'y')], urgent=lambda l: l is urgent)
+            n.text('store broken')
+        self.assertEqual([len(p['embeds']) for p in sent], [1])
+
     def test_unreachable_discord_queues_for_retry(self):
         def fake_urlopen(req, timeout):
             raise urllib.error.URLError('no internet')
