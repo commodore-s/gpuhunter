@@ -1,4 +1,4 @@
-﻿{
+{
     "settings": {
         "_check_interval_note": "Minutes between checks (minimum 5; 0 = run once and exit). Applies after the current wait, no restart needed.",
         "check_interval_minutes": 30,
@@ -127,14 +127,6 @@
             "wait_ms": 45000,
             "settle_ms": 3000,
             "scroll": true
-        },
-        {
-            "name": "target",
-            "enabled": false,
-            "_status": "DISABLED: shows a 'Press & hold to confirm you're a human' bot check (re-checked 2026-12-15)",
-            "search_url": "https://www.target.com/s?searchTerm={query}",
-            "item_selector": "[data-test='product-title']",
-            "price_selector": "[data-test='product-price']"
         }
     ]
 }
