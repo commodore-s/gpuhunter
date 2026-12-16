@@ -253,11 +253,25 @@ def labeled(master, text, row, widget, hint=None):
     return widget
 
 
+ICON_FILE = storage.BASE_DIR / 'assets' / 'icon.ico'
+
+
+def set_icon(window):
+    """Title-bar/taskbar icon. CTkToplevel swaps in CustomTkinter's own icon ~200 ms
+    after opening, so pop-up windows get ours again just after that."""
+    if not ICON_FILE.exists():
+        return
+    window.iconbitmap(str(ICON_FILE))
+    if isinstance(window, ctk.CTkToplevel):
+        window.after(300, lambda: window.winfo_exists() and window.iconbitmap(str(ICON_FILE)))
+
+
 # ============================================================================ app
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
+        set_icon(self)
         self.geometry('1180x740')
         self.minsize(980, 600)
         self.events = queue.Queue()
@@ -629,6 +643,7 @@ class App(ctk.CTk):
         cfg = storage.load_config()
         data = cfg['retailers'][idx] if idx is not None else STORE_TEMPLATE
         win = ctk.CTkToplevel(self)
+        set_icon(win)
         win.title(f"Store settings - {data.get('name')}" if idx is not None else 'New store')
         win.geometry('760x560')
         win.transient(self)
@@ -953,6 +968,12 @@ class App(ctk.CTk):
 
 
 def main():
+    if sys.platform == 'win32':
+        # Own taskbar identity, so Windows shows our icon (not python.exe's) when run from source.
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('GPUHunter.App')
+        except (AttributeError, OSError):
+            pass
     app = App()
     start_tab = os.environ.get('GPUHUNTER_TAB')  # handy for testing/screenshots
     if start_tab:
