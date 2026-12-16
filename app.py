@@ -10,12 +10,10 @@ import ctypes
 import json
 import os
 import queue
-import random
 import sys
 import threading
 import time
 import tkinter as tk
-import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -27,6 +25,8 @@ import scrapers
 import storage
 from alerts import Notifier
 from common import Listing, add_log_sink
+from widgets import Table, fmt_price, labeled, set_icon, split_list
+from worker import LogFile, Worker
 
 APP_NAME = 'GPU Hunter'
 LOG_MAX_LINES = 4000
@@ -44,226 +44,11 @@ STORE_TEMPLATE = {
 
 
 def app_data_dir():
-    # GPUHUNTER_DATA overrides (testing, or a portable install on a USB stick).
+    # GPUHUNTER_DATA overrides it, e.g. for a portable install on a USB stick.
     override = os.environ.get('GPUHUNTER_DATA')
     if override:
         return Path(override)
     return Path(os.environ.get('APPDATA') or Path.home()) / 'GPUHunter'
-
-
-def fmt_price(p):
-    return f"${p:,.2f}" if isinstance(p, (int, float)) else '—'
-
-
-def split_list(text):
-    return [t.strip() for t in text.replace('\n', ',').split(',') if t.strip()]
-
-
-# ============================================================================ log file
-class LogFile:
-    """Everything the Log tab shows, also kept in <data folder>\\gpuhunter.log, so
-    problems can be diagnosed after the fact (the windowed exe has no console).
-    Trimmed to the newer half once it passes 1 MB."""
-    path = None
-    lock = threading.Lock()
-    MAX_BYTES = 1_000_000
-
-    @classmethod
-    def open(cls, path):
-        cls.path = path
-        try:
-            if path.exists() and path.stat().st_size > cls.MAX_BYTES:
-                data = path.read_bytes()[-cls.MAX_BYTES // 2:]
-                path.write_bytes(data[data.find(b'\n') + 1:])
-        except OSError:
-            pass
-
-    @classmethod
-    def write(cls, message):
-        if not cls.path:
-            return
-        stamp = time.strftime('%Y-%m-%d %H:%M:%S')
-        try:
-            with cls.lock, open(cls.path, 'a', encoding='utf-8') as f:
-                f.write(f'{stamp}  {message.rstrip()}\n')
-        except OSError:
-            pass
-
-
-# ============================================================================ worker
-class Worker:
-    """Runs checks on a background thread: on schedule, or when asked."""
-
-    def __init__(self, events):
-        self.events = events
-        self._wake = threading.Event()
-        self._quit = threading.Event()
-        self._abort = False
-        self._force = False
-        self.paused = False
-        self.running = False
-        self.next_run_at = None
-        self.thread = threading.Thread(target=self._loop, name='checker', daemon=True)
-
-    def start(self, auto_start):
-        self.paused = not auto_start
-        if auto_start:
-            self.next_run_at = time.time() + 2  # first check right after launch
-        self.thread.start()
-
-    def check_now(self):
-        self._force = True
-        self._wake.set()
-
-    def set_paused(self, paused):
-        self.paused = paused
-        if not paused and self.next_run_at is None:
-            self.next_run_at = time.time() + 2
-        self._wake.set()
-
-    def stop_current(self):
-        self._abort = True
-
-    def reschedule(self, settings):
-        """Apply a new interval right away instead of after the current wait."""
-        if not self.running:
-            self._schedule(settings)
-
-    def shutdown(self):
-        self._quit.set()
-        self._abort = True
-        self._wake.set()
-
-    def _schedule(self, settings):
-        minutes = monitor.interval_minutes(settings)
-        # Jitter so requests don't land at the exact same second every cycle.
-        self.next_run_at = time.time() + minutes * 60 * random.uniform(0.85, 1.15) if minutes > 0 else None
-
-    def _loop(self):
-        while not self._quit.is_set():
-            due = (not self.paused and self.next_run_at is not None and time.time() >= self.next_run_at)
-            if self._force or due:
-                self._force = False
-                self._run_pass()
-            self._wake.wait(timeout=1.0)
-            self._wake.clear()
-
-    def _run_pass(self):
-        self.running = True
-        self._abort = False
-        self.events.put(('pass_started', None))
-        settings = {'check_interval_minutes': 30}  # fallback schedule if the config can't be read
-        try:
-            config = storage.load_config()
-            settings = config['settings']
-            state = storage.load_state()
-            notifier = monitor.make_notifier(
-                settings,
-                on_alert=lambda l, k, r: self.events.put(('alert', (l, k, r))),
-                on_notice=lambda m: self.events.put(('notice', m)))
-            summary = monitor.run_once(config, state, notifier,
-                                       should_stop=lambda: self._abort or self._quit.is_set())
-            self.events.put(('pass_done', {'state': state, 'count': len(summary['listings']),
-                                           'alerts': len(summary['alerts']),
-                                           'stopped': summary['stopped']}))
-        except Exception as e:
-            LogFile.write(traceback.format_exc())
-            self.events.put(('error', f"{type(e).__name__}: {e}"))
-        finally:
-            self.running = False
-            self._schedule(settings)
-
-
-# ============================================================================ helpers
-class Table(ctk.CTkFrame):
-    """ttk.Treeview with a scrollbar, click-to-sort headers and row actions."""
-
-    def __init__(self, master, columns, widths, on_open=None, height=12):
-        super().__init__(master, fg_color='transparent')
-        self.columns = columns
-        self.tree = ttk.Treeview(self, columns=columns, show='headings', height=height,
-                                 selectmode='browse')
-        for col, w in zip(columns, widths):
-            self.tree.heading(col, text=col, command=lambda c=col: self.sort_by(c))
-            self.tree.column(col, width=w, minwidth=40, stretch=(w >= 250),
-                             anchor='e' if col in ('Price', 'Matched') else 'w')
-        bar = ctk.CTkScrollbar(self, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=bar.set)
-        self.tree.pack(side='left', fill='both', expand=True)
-        bar.pack(side='right', fill='y')
-        self.rows = []          # list of (values, tags, payload)
-        self.payload = {}       # iid -> payload
-        self.sort_col, self.sort_rev = None, False
-        if on_open:
-            self.tree.bind('<Double-1>', lambda e: self._open(on_open))
-            self.tree.bind('<Return>', lambda e: self._open(on_open))
-        for tag, color in (('instock', '#4ade80'), ('out', '#9ca3af'), ('best', '#facc15'),
-                           ('stale', '#6b7280'), ('bad', '#f87171'), ('ok', '#4ade80'),
-                           ('off', '#6b7280')):
-            self.tree.tag_configure(tag, foreground=color)
-
-    def set_rows(self, rows):
-        self.rows = rows
-        self._render()
-
-    def sort_by(self, col):
-        self.sort_rev = (not self.sort_rev) if self.sort_col == col else False
-        self.sort_col = col
-        self._render()
-
-    def _render(self):
-        rows = list(self.rows)
-        if self.sort_col:
-            i = self.columns.index(self.sort_col)
-
-            def key(r):
-                v = r[0][i]
-                if isinstance(v, str) and v.startswith('$'):
-                    try:
-                        return (0, float(v[1:].replace(',', '')))
-                    except ValueError:
-                        pass
-                return (1, str(v).lower())
-            rows.sort(key=key, reverse=self.sort_rev)
-        selected = self.selected()
-        self.tree.delete(*self.tree.get_children())
-        self.payload = {}
-        for values, tags, payload in rows:
-            iid = self.tree.insert('', 'end', values=values, tags=tags)
-            self.payload[iid] = payload
-            if payload is not None and payload == selected:
-                self.tree.selection_set(iid)
-
-    def selected(self):
-        sel = self.tree.selection()
-        return self.payload.get(sel[0]) if sel else None
-
-    def _open(self, fn):
-        p = self.selected()
-        if p is not None:
-            fn(p)
-
-
-def labeled(master, text, row, widget, hint=None):
-    ctk.CTkLabel(master, text=text, anchor='w').grid(row=row, column=0, sticky='w', padx=(0, 12), pady=5)
-    widget.grid(row=row, column=1, sticky='ew', pady=5)
-    if hint:
-        ctk.CTkLabel(master, text=hint, anchor='w', text_color='gray60',
-                     font=ctk.CTkFont(size=11)).grid(row=row, column=2, sticky='w', padx=10)
-    return widget
-
-
-ICON_FILE = storage.BASE_DIR / 'assets' / 'icon.ico'
-
-
-def set_icon(window):
-    """Title-bar/taskbar icon. CTkToplevel swaps in CustomTkinter's own icon ~200 ms
-    after opening, so pop-up windows get ours again just after that."""
-    if not ICON_FILE.exists():
-        return
-    window.iconbitmap(str(ICON_FILE))
-    if isinstance(window, ctk.CTkToplevel):
-        window.after(300, lambda: window.winfo_exists() and window.iconbitmap(str(ICON_FILE)))
 
 
 # ============================================================================ app
@@ -978,11 +763,7 @@ def main():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('GPUHunter.App')
         except (AttributeError, OSError):
             pass
-    app = App()
-    start_tab = os.environ.get('GPUHUNTER_TAB')  # handy for testing/screenshots
-    if start_tab:
-        app.tabs.set(start_tab)
-    app.mainloop()
+    App().mainloop()
 
 
 if __name__ == '__main__':

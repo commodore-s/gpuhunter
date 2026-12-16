@@ -21,6 +21,7 @@ from common import (JUNK_NAME_RE, Listing, as_list, canonical_url, clean_text, l
                     name_matches, parse_price, retailer_of)
 
 BROWSER_CHOICES = ['auto', 'edge', 'chrome']
+DEFAULT_MAX_ITEMS = 10  # matching products kept per store, unless the item says otherwise
 
 # Inside the packaged exe Playwright would look for Chromium in the exe's temporary
 # unpack folder (new on every launch). Point it at the normal per-user location,
@@ -100,13 +101,10 @@ def install_chromium(on_line=log):
     return proc.wait() == 0
 
 
-def check_browser(pref):
-    """Raise BrowserNotFound with a readable message if the setting can't work."""
-    opts = launch_options(pref)
-    if opts.get('channel') == 'chromium' and not chromium_installed():
-        raise BrowserNotFound("Playwright's Chromium isn't downloaded yet; it will be fetched on the next check.")
+def max_items(item, retailer_cfg):
+    """How many matching products to keep per store for this item."""
+    return item.get('max_items') or retailer_cfg.get('max_items') or DEFAULT_MAX_ITEMS
 
-DEFAULT_MAX_ITEMS = 10
 
 # Reads every result card in one go and returns plain data, so nothing goes
 # stale when the page re-renders or navigates.
@@ -315,7 +313,7 @@ class BrowserScraper:
         """Prices read straight off the results page. If some matching cards didn't
         finish loading (bot protection killing some data requests), reload up to
         `retries` times and merge: each attempt tends to fill in different cards."""
-        max_items = item.get('max_items', retailer_cfg.get('max_items', DEFAULT_MAX_ITEMS))
+        limit = max_items(item, retailer_cfg)
         merged, card_count, skipped, unknown = {}, 0, 0, 0
         attempts = 1 + retailer_cfg.get('retries', 0)
         attempt = 0
@@ -332,7 +330,7 @@ class BrowserScraper:
                     merged[l.url] = l
             if not unknown:
                 break
-        listings = list(merged.values())[:max_items]
+        listings = list(merged.values())[:limit]
         self.last_unloaded = unknown  # shown as "partly blocked" on the Stores tab
         note = f", {unknown} with no readable price" if unknown else ''
         tries = f" after {attempt + 1} loads" if attempt else ''
@@ -400,7 +398,7 @@ class BrowserScraper:
         """Turn card snapshots into Listings (result-price mode) or (url, name)
         pairs (product-page mode). Returns (found, skipped_by_filters, unknown_no_price)."""
         result_price_mode = bool(retailer_cfg.get('result_price_selector'))
-        max_items = item.get('max_items', retailer_cfg.get('max_items', DEFAULT_MAX_ITEMS))
+        limit = max_items(item, retailer_cfg)
         retrying = retailer_cfg.get('retries', 0) > 0
         seen, found, skipped, unknown = set(), [], 0, 0
 
@@ -445,7 +443,7 @@ class BrowserScraper:
                                      product_url, price, raw, not oos))
             else:
                 found.append((product_url, name))  # price comes from the product page
-            if len(found) >= max_items:
+            if len(found) >= limit:
                 break
         return found, skipped, unknown
 
