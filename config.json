@@ -18,10 +18,10 @@
             "include": ["5070 ti"],
             "exclude": ["desktop", "laptop", "gaming pc", "prebuilt", "notebook", "water block", "waterblock", "backplate", "bracket", "cable"],
             "max_price": null,
-            "max_items": 10,
+            "max_items": 30,
             "_urls_note": "Per-store pages for this item, for stores whose search doesn't work (MSI, NVIDIA).",
             "urls": {
-                "msi": "https://us-store.msi.com/Graphics-Cards/NVIDIA-GPU/RTX-5070Ti",
+                "msi": "https://us-store.msi.com/Graphics-Cards/NVIDIA-GPU/RTX-5070Ti?sort=p.price&order=ASC",
                 "nvidia": "https://marketplace.nvidia.com/en-us/consumer/graphics-cards/?locale=en-us&page=1&limit=90"
             }
         },
@@ -40,7 +40,7 @@
     "retailers": [
         {
             "name": "bestbuy",
-            "_status": "verified 2026-12-15",
+            "_status": "verified 2026-12-15. Not sorted by price on purpose: low-to-high (sp=Price-Low-To-High) fills page 1 with accessories",
             "search_url": "https://www.bestbuy.com/site/searchpage.jsp?st={query}",
             "item_selector": "li.product-list-item",
             "name_selector": "a.product-list-item-link",
@@ -66,7 +66,7 @@
         },
         {
             "name": "amazon",
-            "_status": "verified 2026-12-15",
+            "_status": "verified 2026-12-15. Not sorted by price on purpose: low-to-high (s=price-asc-rank) fills page 1 with accessories",
             "search_url": "https://www.amazon.com/s?k={query}",
             "item_selector": "[data-component-type='s-search-result']",
             "result_price_selector": ".a-price .a-offscreen",
@@ -76,8 +76,8 @@
         },
         {
             "name": "bhphoto",
-            "_status": "verified 2026-12-15 (data-selenium attributes are stable; class names are not)",
-            "search_url": "https://www.bhphotovideo.com/c/search?q={query}",
+            "_status": "verified 2026-12-15 (data-selenium attributes are stable; class names are not). Sorted lowest price first",
+            "search_url": "https://www.bhphotovideo.com/c/search?q={query}&sort=PRICE_LOW_TO_HIGH",
             "item_selector": "[data-selenium='miniProductPage']",
             "name_selector": "[data-selenium='miniProductPageProductNameLink']",
             "link_selector": "[data-selenium='miniProductPageProductNameLink']",
@@ -87,7 +87,7 @@
         },
         {
             "name": "asus",
-            "_status": "verified 2026-12-15. ASUS's own US store (eshop.asus.com); mostly laptops/monitors, may not carry the GPU you want. Search results leave prices blank, so each match's product page is opened (slower)",
+            "_status": "verified 2026-12-15. ASUS's own US store (eshop.asus.com); mostly laptops/monitors, may not carry the GPU you want. Not sorted by price: its search mixes in monitors/cases, which would push GPUs off page 1. Search results leave prices blank, so each match's product page is opened (slower)",
             "search_url": "https://eshop.asus.com/us/catalogsearch/result/?q={query}",
             "item_selector": "li.product-item",
             "name_selector": "a.product-item-link",

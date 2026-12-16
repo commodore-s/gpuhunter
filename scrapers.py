@@ -156,6 +156,7 @@ NEWEGG_STATE_JS = r"""
   return state.Products.map(p => {
     const cell = p.ItemCell || {};
     const item = cell.Item || '';
+    if (!item) return { href: null, name: '', prices: [], text: '' };  // ad slot, not a product
     const n82 = 'N82E168' + item.replace(/-/g, '');
     const href = links.find(h => h.includes('/p/' + n82) || h.includes('Item=' + item) || h.includes('/p/' + item))
       || (/^\d{2}-\d{3}-\d{3}$/.test(item) ? 'https://www.newegg.com/p/' + n82 : null);
