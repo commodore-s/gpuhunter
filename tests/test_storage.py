@@ -1,5 +1,7 @@
-"""Built-in store definitions reaching existing installs (storage.sync_store_defaults)."""
+"""Built-in store definitions reaching existing installs (storage.sync_store_defaults),
+and the data folder a command-line run or service uses."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,6 +84,51 @@ class SyncStoreDefaults(unittest.TestCase):
         before = self.user.stat().st_mtime_ns
         self.assertEqual(storage.sync_store_defaults(), [])
         self.assertEqual(self.user.stat().st_mtime_ns, before)
+
+
+class DataDirFromEnv(unittest.TestCase):
+    """GPUHUNTER_DATA: one folder for config, state and history, away from the code."""
+    KEYS = ('DATA_DIR', 'CONFIG_FILE', 'LOG_FILE', 'STATE_FILE')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        self.data = d / 'data'
+        bundled = d / 'bundled.json'
+        bundled.write_text(json.dumps({'settings': {}, 'watchlist': [], 'retailers': [OLD]}))
+        originals = {k: getattr(storage, k) for k in self.KEYS}
+        self.addCleanup(lambda: [setattr(storage, k, v) for k, v in originals.items()])
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.dict(os.environ, {}, clear=False).start()  # puts the environment back afterwards
+        for key in ('GPUHUNTER_DATA', 'CONFIG_FILE', 'LOG_FILE', 'STATE_FILE'):
+            os.environ.pop(key, None)
+        mock.patch.object(storage, 'DEFAULT_CONFIG', bundled).start()
+
+    def test_folder_is_created_seeded_and_used(self):
+        os.environ['GPUHUNTER_DATA'] = str(self.data)
+        storage.use_data_dir_from_env()
+        self.assertEqual(storage.DATA_DIR, self.data)
+        self.assertEqual(storage.CONFIG_FILE, self.data / 'config.json')
+        self.assertEqual((storage.LOG_FILE.name, storage.STATE_FILE.name), ('price_history.csv', 'state.json'))
+        self.assertEqual(json.loads(storage.CONFIG_FILE.read_text())['retailers'], [OLD])
+
+    def test_existing_settings_are_kept(self):
+        self.data.mkdir()
+        (self.data / 'config.json').write_text(json.dumps({'settings': {'check_interval_minutes': 45}}))
+        os.environ['GPUHUNTER_DATA'] = str(self.data)
+        storage.use_data_dir_from_env()
+        self.assertEqual(storage.load_config()['settings']['check_interval_minutes'], 45)
+
+    def test_single_file_variable_wins(self):
+        os.environ.update(GPUHUNTER_DATA=str(self.data), CONFIG_FILE=str(self.data.parent / 'elsewhere.json'))
+        storage.use_data_dir_from_env()
+        self.assertFalse(self.data.exists())
+
+    def test_unset_changes_nothing(self):
+        before = {k: getattr(storage, k) for k in self.KEYS}
+        storage.use_data_dir_from_env()
+        self.assertEqual({k: getattr(storage, k) for k in self.KEYS}, before)
 
 
 if __name__ == '__main__':

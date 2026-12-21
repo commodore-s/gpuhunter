@@ -1,6 +1,7 @@
 """A whole check pass, with the browser and Discord faked and files in a temp folder."""
 import csv
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -270,6 +271,61 @@ class RunOnce(unittest.TestCase):
                          monitor.MIN_INTERVAL_MINUTES)
         self.assertEqual(monitor.interval_minutes({'check_interval_minutes': 120}), 120)
         self.assertEqual(monitor.interval_minutes({}), 0)
+
+
+class CommandLineStop(unittest.TestCase):
+    """python monitor.py as a service: SIGTERM (what `systemctl stop` sends) and
+    Ctrl+C end the check in progress instead of killing the process."""
+
+    def run_main(self, interval, signal_arrives, during_check=True):
+        """signal_arrives(handlers) plays the signal with the handlers main() registered.
+        during_check: it arrives while a store is being read, else during the wait
+        between checks. Returns (handlers, should_stop() before and after per
+        check, signals a repeated stop request re-raised)."""
+        handlers, stops, kills = {}, [], []
+        config = {'settings': {'check_interval_minutes': interval}, 'watchlist': []}
+
+        def fake_run_once(*args, should_stop=lambda: False, **kwargs):
+            stops.append(should_stop())
+            if during_check:
+                signal_arrives(handlers)
+                stops.append(should_stop())
+            return {'listings': [], 'alerts': [], 'stopped': True}
+
+        def wait_between_checks(seconds, should_stop):
+            assert len(stops) == 1, 'a second check ran after the signal'
+            signal_arrives(handlers)
+
+        with (mock.patch('signal.signal', lambda signum, fn: handlers.__setitem__(signum, fn)),
+              mock.patch('monitor.os.kill', lambda pid, sig: kills.append(sig)),
+              mock.patch('sys.argv', ['monitor.py']),
+              mock.patch.object(storage, 'load_config', lambda: config),
+              mock.patch.object(storage, 'load_state', lambda: {}),
+              mock.patch.object(monitor, 'run_once', fake_run_once),
+              mock.patch.object(monitor, '_pause', wait_between_checks),
+              mock.patch.object(monitor.time, 'sleep',  # a plain sleep would ignore the signal
+                                side_effect=AssertionError('the wait between checks must be _pause()')),
+              mock.patch.object(monitor, 'log')):
+            monitor.main()
+        return handlers, stops, kills
+
+    def test_sigterm_during_a_check_ends_it(self):
+        handlers, stops, _ = self.run_main(0, lambda h: h[signal.SIGTERM](signal.SIGTERM, None))
+        self.assertEqual(stops, [False, True])
+        self.assertEqual(set(handlers), {signal.SIGTERM, signal.SIGINT})
+
+    def test_sigterm_during_the_wait_exits_without_another_check(self):
+        _, stops, _ = self.run_main(30, lambda h: h[signal.SIGTERM](signal.SIGTERM, None), during_check=False)
+        self.assertEqual(stops, [False])
+
+    def test_ctrl_c_is_the_same_orderly_stop(self):
+        _, stops, _ = self.run_main(0, lambda h: h[signal.SIGINT](signal.SIGINT, None))
+        self.assertEqual(stops, [False, True])
+
+    def test_second_signal_ends_it_at_once(self):
+        _, _, kills = self.run_main(0, lambda h: h[signal.SIGTERM](signal.SIGTERM, None)
+                                    or h[signal.SIGTERM](signal.SIGTERM, None))
+        self.assertEqual(kills, [signal.SIGTERM])
 
 
 if __name__ == '__main__':
