@@ -46,7 +46,9 @@ class Worker:
     """Runs checks on a background thread: on schedule, or when asked.
 
     Events put on the queue: ('pass_started', None), ('pass_done', summary),
-    ('alert', (listing, kind, reason)), ('notice', text), ('error', text).
+    ('alert', (listing, kind, reason)), ('notice', text), ('error', text),
+    and ('status', dict) whenever what the worker is doing changes - its
+    running/paused state, when the next check is due, the interval in use.
     """
 
     def __init__(self, events):
@@ -58,13 +60,27 @@ class Worker:
         self.paused = False
         self.running = False
         self.next_run_at = None
+        self.interval_minutes = 0
         self.thread = threading.Thread(target=self._loop, name='checker', daemon=True)
 
+    def status(self):
+        """For whoever is watching: what the worker is doing and when it is next due."""
+        return {'running': self.running, 'paused': self.paused,
+                'next_run_at': self.next_run_at, 'interval_minutes': self.interval_minutes}
+
     def start(self, auto_start):
-        self.paused = not auto_start
-        if auto_start:
-            self.next_run_at = time.time() + 2  # first check right after launch
+        self.arm(auto_start)
         self.thread.start()
+
+    def arm(self, auto_start, settings=None):
+        """Settle the schedule before the thread runs (start() does this first):
+        paused, or a first check two seconds away; with `settings`, also the
+        interval in use. On its own so a daemon can have its worker's status
+        settled before the first client connects."""
+        self.paused = not auto_start
+        self.next_run_at = time.time() + 2 if auto_start else None
+        if settings is not None:
+            self.interval_minutes = monitor.interval_minutes(settings)
 
     def check_now(self):
         self._force = True
@@ -75,6 +91,7 @@ class Worker:
         if not paused and self.next_run_at is None:
             self.next_run_at = time.time() + 2
         self._wake.set()
+        self._report()
 
     def stop_current(self):
         self._abort = True
@@ -91,8 +108,13 @@ class Worker:
 
     def _schedule(self, settings):
         minutes = monitor.interval_minutes(settings)
+        self.interval_minutes = minutes
         # Jitter so requests don't land at the exact same second every cycle.
         self.next_run_at = time.time() + minutes * 60 * random.uniform(0.85, 1.15) if minutes > 0 else None
+        self._report()
+
+    def _report(self):
+        self.events.put(('status', self.status()))
 
     def _loop(self):
         while not self._quit.is_set():

@@ -1,5 +1,8 @@
-"""Shared data type and text helpers (no browser / network code here)."""
+"""Shared helpers: the Listing type, text matching, logging, and a clean stop on a
+signal. No browser or network code here."""
+import os
 import re
+import signal
 import sys
 import threading
 from dataclasses import dataclass
@@ -30,6 +33,26 @@ def log(message):
 def add_log_sink(fn):
     with _log_lock:
         _log_sinks.append(fn)
+
+
+def remove_log_sink(fn):
+    with _log_lock:
+        if fn in _log_sinks:
+            _log_sinks.remove(fn)
+
+
+def stop_on_signal(stop):
+    """Ctrl+C and SIGTERM set `stop` (a threading.Event) instead of killing the
+    process - a service manager's "stop" sends SIGTERM. The engine then ends the
+    check in progress after its current store and saves it. A second signal goes
+    down the usual way, at once."""
+    def handler(signum, _frame):
+        if stop.is_set():
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        stop.set()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handler)
 
 
 @dataclass

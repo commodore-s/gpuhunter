@@ -19,13 +19,12 @@ import datetime
 import math
 import os
 import random
-import signal
 import threading
 import time
 
 import storage
 from alerts import Notifier, evaluate
-from common import Listing, in_quiet_hours, log, name_matches, price_ok, under_target
+from common import Listing, in_quiet_hours, log, name_matches, price_ok, stop_on_signal, under_target
 
 MIN_INTERVAL_MINUTES = 5  # guard against a typo like 0.5 hammering every retailer
 STORE_GAP_S = (20, 40)    # seconds between two searches at the same store
@@ -305,20 +304,6 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
     return summary
 
 
-def _stop_on_signal(stop):
-    """Ctrl+C and SIGTERM ask the engine to stop instead of killing the process
-    (a service manager's "stop" sends SIGTERM): the check in progress ends after
-    its current store and is saved, and the wait between checks is cut short.
-    A second signal goes down the usual way, at once."""
-    def handler(signum, _frame):
-        if stop.is_set():
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
-        stop.set()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, handler)
-
-
 def main():
     parser = argparse.ArgumentParser(description="Price/stock monitor with Discord alerts")
     parser.add_argument('--once', action='store_true',
@@ -337,7 +322,7 @@ def main():
         return
 
     stop = threading.Event()
-    _stop_on_signal(stop)
+    stop_on_signal(stop)
     while not stop.is_set():
         try:
             config = storage.load_config()  # re-read each pass so edits apply without a restart

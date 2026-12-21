@@ -1,4 +1,5 @@
-"""The desktop app's background checker: scheduling, pausing, failures."""
+"""The background checker the desktop app and the daemon share: scheduling,
+pausing, failures, and telling watchers what it is doing."""
 import queue
 import time
 import unittest
@@ -9,13 +10,6 @@ import storage
 import worker
 
 SETTINGS = {'check_interval_minutes': 15}
-
-
-def drain(events):
-    out = []
-    while not events.empty():
-        out.append(events.get_nowait()[0])
-    return out
 
 
 class WorkerSchedule(unittest.TestCase):
@@ -34,6 +28,10 @@ class WorkerSchedule(unittest.TestCase):
         self.runs.append(time.time())
         return {'listings': [], 'alerts': [], 'stopped': False}
 
+    def kinds(self):
+        """The kinds of event waiting on the queue, without taking any."""
+        return [kind for kind, _ in list(self.events.queue)]
+
     def wait_for(self, cond, timeout=5):
         end = time.time() + timeout
         while time.time() < end and not cond():
@@ -42,12 +40,37 @@ class WorkerSchedule(unittest.TestCase):
 
     def test_auto_start_runs_once_then_waits_the_interval(self):
         self.w.start(auto_start=True)
-        self.assertTrue(self.wait_for(lambda: self.runs and not self.w.running))
+        self.assertTrue(self.wait_for(lambda: self.kinds()[-1:] == ['status']))  # one check, then scheduled
         time.sleep(1.5)
         self.assertEqual(len(self.runs), 1)
         minutes = (self.w.next_run_at - time.time()) / 60
         self.assertTrue(15 * 0.85 - 0.1 <= minutes <= 15 * 1.15, minutes)
-        self.assertEqual(drain(self.events), ['pass_started', 'pass_done'])
+        self.assertEqual(self.kinds(), ['pass_started', 'pass_done', 'status'])
+
+    def test_status_tells_watchers_what_is_happening(self):
+        self.w.start(auto_start=False)
+        self.assertEqual(self.w.status(), {'running': False, 'paused': True,
+                                           'next_run_at': None, 'interval_minutes': 0})
+        self.w.check_now()
+        self.assertTrue(self.wait_for(lambda: self.kinds()[-1:] == ['status']))
+        status = self.w.events.queue[-1][1]
+        self.assertEqual((status['running'], status['paused'], status['interval_minutes']),
+                         (False, True, 15))
+        self.assertGreater(status['next_run_at'], time.time() + 15 * 0.85 * 60 - 60)
+        self.w.set_paused(False)
+        self.assertEqual((self.w.events.queue[-1][0], self.w.events.queue[-1][1]['paused']), ('status', False))
+
+    def test_arm_settles_the_schedule_before_the_thread_runs(self):
+        # The daemon does this before opening its socket, so no client can be told
+        # a status that is about to change.
+        self.w.arm(auto_start=True)
+        self.assertEqual((self.w.paused, self.w.next_run_at is not None), (False, True))
+        self.assertFalse(self.w.thread.is_alive())
+        self.w.arm(auto_start=False)
+        self.assertEqual(self.w.status(), {'running': False, 'paused': True,
+                                           'next_run_at': None, 'interval_minutes': 0})
+        self.w.arm(auto_start=True, settings={'check_interval_minutes': 45})
+        self.assertEqual(self.w.status()['interval_minutes'], 45)  # known before the first check
 
     def test_paused_start_does_nothing_until_asked(self):
         self.w.start(auto_start=False)
@@ -67,7 +90,7 @@ class WorkerSchedule(unittest.TestCase):
         with mock.patch.object(monitor, 'run_once', boom), mock.patch.object(worker.LogFile, 'write'):
             self.w.start(auto_start=True)
             self.assertTrue(self.wait_for(lambda: self.w.next_run_at and self.w.next_run_at > time.time() + 60))
-        kinds = drain(self.events)
+        kinds = self.kinds()
         self.assertIn('error', kinds)
         self.assertFalse(self.w.running)
 
