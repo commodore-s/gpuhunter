@@ -195,3 +195,8 @@ def as_list(value):
 
 def clean_text(text):
     return ' '.join((text or '').split())
+
+
+def fmt_price(p):
+    """1234.5 -> '$1,234.50'; anything else (None: no price was shown) -> a dash."""
+    return f"${p:,.2f}" if isinstance(p, (int, float)) else '—'

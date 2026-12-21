@@ -4,12 +4,9 @@ from tkinter import ttk
 import customtkinter as ctk
 
 import storage
+from common import fmt_price  # noqa: F401  (app.py imports it from here)
 
 ICON_FILE = storage.BASE_DIR / 'assets' / 'icon.ico'
-
-
-def fmt_price(p):
-    return f"${p:,.2f}" if isinstance(p, (int, float)) else '—'
 
 
 def split_list(text):

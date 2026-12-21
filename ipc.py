@@ -8,7 +8,8 @@ find the daemon. The socket is readable by its owner alone: only the same user
 (and root) can connect.
 
 Server -> client, each {"type": ...}:
-    hello     {status, state, log, data_dir, history_file}   first message after connecting;
+    hello     {status, state, log, data_dir, history_file, config_file}
+                                                              first message after connecting;
                                                               log: the log messages so far
     log       {ts, text}                                     everything the engine logs
     status    {running, paused, next_run_at, interval_minutes}

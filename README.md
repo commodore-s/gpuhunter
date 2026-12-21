@@ -4,8 +4,9 @@ A desktop app that watches store prices and stock for the products you
 choose. It alerts you on screen, and optionally on Discord, when something comes
 back in stock or drops under your target price.
 
-It has a window on Windows (`app.py`), and runs as a background service on
-Linux (`daemon.py`) for a machine that is always on.
+It has a window on Windows (`app.py`). On Linux it can instead run as a
+background service (`daemon.py`) on a machine that is always on, with a
+terminal interface (`tui.py`) that you attach to over SSH.
 
 Stores: Best Buy, Newegg, Amazon, B&H Photo, ASUS, MSI, NVIDIA, Walmart.
 
@@ -138,8 +139,23 @@ From then on:
 - Clients find the daemon through `$XDG_RUNTIME_DIR/gpuhunter.sock`, which only
   your user can open. `GPUHUNTER_SOCKET` moves it elsewhere.
 
-To set off a check by hand (or `pause`, `resume`, `stop`, or ask for `status`),
-from anywhere your user can log in:
+### 6. Use it from a terminal
+
+Log in over SSH and attach the terminal interface, a client of the daemon:
+
+```bash
+~/gpuhunter/.venv/bin/python tui.py
+```
+
+It shows the dashboard, the alerts, every store's health, the log, and the
+watchlist with the settings. The keys are listed at the bottom of the screen;
+`1` to `5` switch tabs. `q` only leaves the screen: the daemon keeps checking.
+`e` opens `config.json` in your `$EDITOR` and tells the daemon when you save,
+`o` opens the page of the selected row, and clicking a column header sorts by
+it. If GPU Hunter isn't running, the screen says so, and how to start it.
+
+To set off a check from a script (or to `pause`, `resume`, `stop`, or ask for
+`status`), one line of Python does it:
 
 ```bash
 cd ~/gpuhunter && .venv/bin/python -c "from ipc import Client; print(Client().ask('check_now'))"
@@ -179,6 +195,7 @@ copied there on first run. **Never put a Discord webhook URL in it.**
 | `app.py` | CustomTkinter UI (Dashboard, Watchlist, Stores, Settings, Log) |
 | `daemon.py` | The engine as a background service; logs to stdout, stops on SIGTERM |
 | `ipc.py` | The daemon's Unix socket: the protocol, the server, and a client |
+| `tui.py` | Terminal interface, a client of the daemon (Dashboard, Alerts, Stores, Log, Watchlist & settings) |
 | `worker.py` | Background thread that runs check passes on a schedule |
 | `monitor.py` | One check pass: searches, filtering, state, alerts, CSV; also a command-line loop |
 | `scrapers.py` | Playwright browser, page loading, card and page-data extraction |

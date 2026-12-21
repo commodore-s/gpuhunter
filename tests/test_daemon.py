@@ -55,7 +55,7 @@ class DaemonOverSocket(unittest.TestCase):
         d = Path(tmp.name)
         self.data_dir, self.sock = d, d / 'gpuhunter.sock'
         for name, value in (('LOG_FILE', d / 'history.csv'), ('STATE_FILE', d / 'state.json'),
-                            ('DATA_DIR', d)):
+                            ('CONFIG_FILE', d / 'config.json'), ('DATA_DIR', d)):
             patcher = mock.patch.object(storage, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -101,8 +101,9 @@ class DaemonOverSocket(unittest.TestCase):
         self.assertEqual((hello['status']['paused'], hello['status']['running']), (True, False))
         self.assertEqual(hello['status']['interval_minutes'], 15)  # settled before anyone could connect
         self.assertEqual(hello['state'], {'listings': {}, 'health': {}, 'alert_history': []})
-        self.assertEqual((hello['data_dir'], hello['history_file']),
-                         (str(self.data_dir), str(self.data_dir / 'history.csv')))
+        self.assertEqual((hello['data_dir'], hello['history_file'], hello['config_file']),
+                         (str(self.data_dir), str(self.data_dir / 'history.csv'),
+                          str(self.data_dir / 'config.json')))
         self.assertIsInstance(hello['log'], list)
 
     def test_the_daemons_own_log_lines_reach_clients(self):

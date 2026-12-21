@@ -39,7 +39,8 @@ class Daemon:
     def hello(self):
         return {'type': 'hello', 'status': self.worker.status(), 'state': self.state,
                 'log': list(self.server.history), 'data_dir': str(storage.DATA_DIR),
-                'history_file': str(storage.LOG_FILE), 'pid': os.getpid()}
+                'history_file': str(storage.LOG_FILE), 'config_file': str(storage.CONFIG_FILE),
+                'pid': os.getpid()}
 
     def handle(self, cmd, reply):
         """A client's command. Every command gets exactly one reply, to its sender."""
