@@ -151,8 +151,16 @@ It shows the dashboard, the alerts, every store's health, the log, and the
 watchlist with the settings. The keys are listed at the bottom of the screen;
 `1` to `5` switch tabs. `q` only leaves the screen: the daemon keeps checking.
 `e` opens `config.json` in your `$EDITOR` and tells the daemon when you save,
-`o` opens the page of the selected row, and clicking a column header sorts by
-it. If GPU Hunter isn't running, the screen says so, and how to start it.
+and clicking a column header sorts by it. If GPU Hunter isn't running, the
+screen says so, and how to start it.
+
+`o` copies the selected row's link to the clipboard of the machine your
+terminal runs on. The screen asks the terminal itself for that, so it works
+over SSH with nothing installed on the server. Most modern terminals can
+(iTerm2, kitty, Ghostty, WezTerm, Windows Terminal, GNOME's and other VTE
+terminals); Apple's Terminal, mosh and a default xterm cannot. So the link is
+also shown above the keys and printed once more when you leave, and product
+names are clickable links where your terminal opens those.
 
 To set off a check from a script (or to `pause`, `resume`, `stop`, or ask for
 `status`), one line of Python does it:

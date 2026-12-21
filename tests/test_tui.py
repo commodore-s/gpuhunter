@@ -1,6 +1,8 @@
 """tui.py: the row-building on its own, then the screen driven headlessly against a
 real daemon over a real socket (only the check itself is faked)."""
 import asyncio
+import contextlib
+import io
 import json
 import os
 import socket
@@ -151,6 +153,20 @@ class PlainHelpers(unittest.TestCase):
         with mock.patch.dict(os.environ, {'EDITOR': '', 'VISUAL': ''}), \
                 mock.patch.object(tui.shutil, 'which', lambda name: False):
             self.assertEqual(tui.default_editor(), '')
+
+    def test_main_prints_the_last_link_with_a_plain_print(self):
+        # Not through Rich: that would fold a link longer than the screen into a broken one.
+        link = 'https://shop.test/a/' + 'x' * 300
+        with mock.patch.object(tui, 'Client', return_value=mock.Mock()), \
+                mock.patch.object(tui.GpuHunterApp, 'run', autospec=True, side_effect=lambda app: app.exit(link)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tui.main(), 0)
+        self.assertEqual(out.getvalue(), f'Link: {link}\n')
+        with mock.patch.object(tui, 'Client', return_value=mock.Mock()), \
+                mock.patch.object(tui.GpuHunterApp, 'run', autospec=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            tui.main()  # nothing copied: nothing printed
+        self.assertEqual(out.getvalue(), '')
 
 
 @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'this platform has no Unix sockets')
@@ -328,13 +344,17 @@ class TuiOverSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([style_of(table, r, 3) for r in range(3)],
                          ['bold yellow', 'grey58', 'bold yellow'])  # the colours travel with their rows
 
-    async def test_o_opens_the_page_of_the_selected_row(self):
+    async def test_o_puts_the_link_on_the_clipboard_and_shows_it(self):
         await self.open()
+        bar = self.app.query_one('#link_bar')
+        self.assertNotIn('visible', bar.classes)  # nothing shown before a link is copied
         self.app.query_one('#dash').focus()
         await self.pilot.press('down')
-        with mock.patch('tui.webbrowser.open') as opened:
-            await self.pilot.press('o')
-        opened.assert_called_once_with('https://shop.test/b')
+        await self.pilot.press('o')
+        self.assertEqual(self.app.clipboard, 'https://shop.test/b')  # what the terminal is asked to copy
+        self.assertIn('visible', bar.classes)
+        self.assertTrue(text_of(bar).startswith('Link\nhttps://shop.test/b\n'))  # shown too, to select by hand
+        self.assertTrue(any(line.endswith('Link: https://shop.test/b') for line in self.app.shown_log))
 
     async def test_e_edits_the_config_and_the_daemon_takes_the_new_interval(self):
         await self.open()
@@ -353,8 +373,18 @@ class TuiOverSocket(unittest.IsolatedAsyncioTestCase):
         await self.pilot.press('q')
         await self.until(lambda: not self.app.is_running)
         self.assertEqual(self.app.return_code, 0)
+        self.assertIsNone(self.app.return_value)  # nothing was copied: nothing to print
         self.assertTrue(self.thread.is_alive())
         self.assertTrue(self.sock.exists())
+
+    async def test_leaving_prints_the_last_link_in_the_terminal(self):
+        # For terminals that cannot take the clipboard request: in the plain terminal
+        # the link is one line, wrapped by the terminal itself, and selects whole.
+        await self.open()
+        await self.pilot.press('o')
+        await self.pilot.press('q')
+        await self.until(lambda: not self.app.is_running)
+        self.assertEqual(self.app.return_value, 'https://shop.test/a')
 
     async def test_the_daemon_stopping_ends_the_screen(self):
         await self.open()

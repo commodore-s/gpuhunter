@@ -13,7 +13,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 
 from rich.text import Text
 from textual.app import App, ComposeResult, SuspendNotSupported
@@ -211,13 +210,15 @@ class GpuHunterApp(App):
     #summary { height: auto; padding: 0 1; color: $success; }
     #store_note { height: auto; max-height: 7; padding: 0 1; color: $text-muted; }
     #settings { height: auto; padding: 0 1; }
+    #link_bar { display: none; height: auto; padding: 0 1; background: $panel; }
+    #link_bar.visible { display: block; }
     DataTable { height: 1fr; }
     """
     BINDINGS = [
         Binding('c', 'check_now', 'Check now'),
         Binding('p', 'toggle_pause', 'Pause/Resume'),
         Binding('s', 'stop_check', 'Stop check'),
-        Binding('o', 'open_row', 'Open page'),
+        Binding('o', 'copy_link', 'Copy link'),
         Binding('e', 'edit_config', 'Edit config.json'),
         Binding('i', 'toggle_in_stock', 'In stock only'),
         Binding('h', 'toggle_stale', 'Show stale'),
@@ -238,6 +239,7 @@ class GpuHunterApp(App):
         self.config_file = self.data_dir = self.history_file = None
         self.current_job = ''
         self._shown_status = None
+        self.last_link = None                  # printed in the terminal when the screen is left
         self.toasts, self.shown_log = [], []      # what was shown, for the tests
         self.links = {'dash': {}, 'alerts': {}}   # table -> row key -> page it opens
         self.sorting = {}                         # table -> (column, descending)
@@ -269,6 +271,7 @@ class GpuHunterApp(App):
             with TabPane('Watchlist & settings', id='tab_settings'):
                 yield Static('', id='settings')
                 yield DataTable(id='watchlist')
+        yield Static('', id='link_bar')  # the last copied link, shown until the screen is left
         yield Footer()
 
     def on_mount(self):
@@ -344,11 +347,13 @@ class GpuHunterApp(App):
                 self.toast(m.get('error') or 'not done', title='Not done', severity='error')
 
     def show_log(self, line):
-        body = line['text']
+        self.log_line(line['text'], line['ts'])
+
+    def log_line(self, body, ts=None):
         style = ('green' if body.startswith(('[ALERT]', '✅')) else
                  'red' if body.startswith('[!]') else
                  'yellow' if body.startswith(('[NOTICE]', '⚠', '[?]', '[-]')) else '')
-        text = f"{time.strftime('%H:%M:%S', time.localtime(line['ts']))}  {body}"
+        text = f"{time.strftime('%H:%M:%S', time.localtime(ts or time.time()))}  {body}"
         self.shown_log.append(text)
         del self.shown_log[:-LOG_KEEP]
         self.query_one('#log', RichLog).write(Text(text, style=style))
@@ -487,17 +492,37 @@ class GpuHunterApp(App):
     def action_tab(self, tab: str):
         self.query_one(TabbedContent).active = TAB_IDS[tab]
 
-    def action_open_row(self):
-        """Open the page of the selected row (the table in focus, or the active tab's)."""
+    def selected_url(self):
+        """The page of the selected row: of the table in focus, else of the active tab's."""
         table = self.focused
         if not (isinstance(table, DataTable) and table.id in self.links):
             table_id = {'tab_dashboard': 'dash', 'tab_alerts': 'alerts'}.get(self.query_one(TabbedContent).active)
             table = self.query_one(f'#{table_id}', DataTable) if table_id else None
         if table is not None and table.row_count:
             row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
-            url = self.links[table.id].get(row_key)
-            if url:
-                webbrowser.open(url)
+            return self.links[table.id].get(row_key)
+
+    def action_copy_link(self):
+        """The selected row's page onto the clipboard of the machine the terminal runs
+        on. This asks the terminal itself (OSC 52), so it works over SSH with nothing
+        installed on the server - in most terminals. The link is shown as well, for
+        the others, printed once more on leaving, and product names are links a
+        terminal may open on a click."""
+        url = self.selected_url()
+        if url:
+            self.last_link = url
+            self.copy_to_clipboard(url)
+            bar = self.query_one('#link_bar', Static)
+            bar.update(Text.assemble(('Link', 'bold'), '\n', url, '\n',   # the link alone on its line, to select
+                                     ('Copied to the clipboard of the machine your terminal runs on, where the '
+                                      'terminal can do that (macOS Terminal and mosh cannot: select the line above '
+                                      'instead). Clicking a product name opens its page where the terminal opens '
+                                      'links.', 'grey58')))
+            bar.add_class('visible')
+            self.log_line(f'Link: {url}')
+
+    def action_quit(self):
+        self.exit(self.last_link)  # main() prints it in the plain terminal, after the screen is gone
 
     def action_edit_config(self):
         """config.json in $EDITOR, the screen set aside meanwhile; then tell the daemon."""
@@ -545,6 +570,11 @@ def main():
         return 1
     app = GpuHunterApp(client)
     app.run()
+    if app.return_value:
+        # The last link copied with `o`, printed with a plain print now that the screen
+        # is gone: nothing wraps it here, so a long one is wrapped by the terminal
+        # itself and selects as one unbroken line.
+        print(f'Link: {app.return_value}', flush=True)
     return app.return_code
 
 
