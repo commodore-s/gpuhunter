@@ -7,6 +7,10 @@ runs on its own without the GUI:
     python monitor.py --once     # one pass and exit
     python monitor.py --test-alert
 
+Files live next to the code, or in the folder named by GPUHUNTER_DATA. Ctrl+C
+and SIGTERM (what `systemctl stop` sends) end the check in progress after its
+current store instead of killing the process, so nothing is left half-written.
+
 Discord webhook: settings.discord_webhook_url in config.json, or the
 DISCORD_WEBHOOK_URL environment variable (which wins if set).
 """
@@ -15,6 +19,8 @@ import datetime
 import math
 import os
 import random
+import signal
+import threading
 import time
 
 import storage
@@ -299,6 +305,20 @@ def run_once(config, state, notifier, should_stop=lambda: False, latest_watchlis
     return summary
 
 
+def _stop_on_signal(stop):
+    """Ctrl+C and SIGTERM ask the engine to stop instead of killing the process
+    (a service manager's "stop" sends SIGTERM): the check in progress ends after
+    its current store and is saved, and the wait between checks is cut short.
+    A second signal goes down the usual way, at once."""
+    def handler(signum, _frame):
+        if stop.is_set():
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        stop.set()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handler)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Price/stock monitor with Discord alerts")
     parser.add_argument('--once', action='store_true',
@@ -316,7 +336,9 @@ def main():
         notifier.deals([(sample, 'restock', 'Test alert')])
         return
 
-    while True:
+    stop = threading.Event()
+    _stop_on_signal(stop)
+    while not stop.is_set():
         try:
             config = storage.load_config()  # re-read each pass so edits apply without a restart
             state = storage.load_state()
@@ -324,19 +346,22 @@ def main():
             raise SystemExit(f"[-] {e}")
         started = time.monotonic()
         try:
-            run_once(config, state, make_notifier(config['settings']),
+            run_once(config, state, make_notifier(config['settings']), should_stop=stop.is_set,
                      latest_watchlist=lambda: storage.load_config()['watchlist'])
         except Exception as e:
             log(f"[!] Run failed: {type(e).__name__}: {e}")
         log(f"[+] Pass complete in {time.monotonic() - started:.0f}s")
 
+        if stop.is_set():
+            break
         interval = interval_minutes(config['settings'])
         if args.once or interval <= 0:
             return
         # Jitter so requests don't land at the exact same second every cycle.
         sleep_s = interval * 60 * random.uniform(0.85, 1.15)
         log(f"[*] Next check in {sleep_s / 60:.1f} min")
-        time.sleep(sleep_s)
+        _pause(sleep_s, stop.is_set)  # in short steps, so "stop" doesn't wait the interval out
+    log("\n[*] Stopped.")
 
 
 if __name__ == '__main__':

@@ -1,7 +1,10 @@
 """Config, CSV history and alert state on disk.
 
 Where files live:
-  * Command line: next to the code (or CONFIG_FILE / LOG_FILE / STATE_FILE env vars).
+  * Command line: next to the code, or in the folder named by GPUHUNTER_DATA
+                  (seeded from the default config on first run) - what a
+                  service uses. CONFIG_FILE / LOG_FILE / STATE_FILE still move
+                  a single file.
   * Desktop app:  set_data_dir(%APPDATA%/GPUHunter), seeded from the bundled
                   default config on first run.
 """
@@ -46,6 +49,19 @@ def set_data_dir(path):
     if not CONFIG_FILE.exists() and DEFAULT_CONFIG.exists():
         shutil.copyfile(DEFAULT_CONFIG, CONFIG_FILE)
     return DATA_DIR
+
+
+def use_data_dir_from_env():
+    """GPUHUNTER_DATA names one folder for config, state, CSV and the browser
+    profile, so a service or a command-line run doesn't turn the repo's own
+    config.json into its live settings or keep state next to the code. Does
+    nothing when it is unset."""
+    if os.environ.get('GPUHUNTER_DATA') and not any(
+            os.environ.get(k) for k in ('CONFIG_FILE', 'LOG_FILE', 'STATE_FILE')):
+        set_data_dir(os.environ['GPUHUNTER_DATA'])
+
+
+use_data_dir_from_env()
 
 
 def now_str():
